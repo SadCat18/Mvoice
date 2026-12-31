@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import shutil
 from pathlib import Path
@@ -22,6 +23,7 @@ from qfluentwidgets import (
 
 from mvoice.audio.soundboard import SoundboardEngine
 from mvoice.audio.stream_engine import RealtimeAudioEngine
+from mvoice.audio.win_default_mic import DefaultMicGuard
 from mvoice.config import BASE_DIR, RVC_DIR, AppConfig, VoicePreset
 from mvoice.hotkeys.win_hotkey import WinGlobalHotkeyManager
 from mvoice.ui.pages.offline_page import OfflinePage
@@ -110,6 +112,8 @@ class MvoiceMainWindow(FluentWindow):
             soundboard=self.soundboard,
             ai_engine=None,
         )
+        self.mic_guard = DefaultMicGuard()
+        atexit.register(self._safe_restore_mic)
 
         # Navigation pages
         self.voice_page = VoicePage(config, self)
@@ -220,16 +224,32 @@ class MvoiceMainWindow(FluentWindow):
         t = self.audio_engine.get_telemetry()
         self.voice_page.update_telemetry(t)
 
+    def _safe_restore_mic(self) -> None:
+        if self.config.audio.auto_switch_default_mic:
+            try:
+                self.mic_guard.restore_real_mic(self.config.audio.input_device_name)
+            except Exception:
+                pass
+
     def _toggle_stream(self) -> None:
         if self.audio_engine.is_running:
             self.audio_engine.stop()
+            self._safe_restore_mic()
             self.voice_page.set_running(False)
-            InfoBar.info("已停止", "实时音频流已停止。", parent=self, duration=2000)
+            InfoBar.info("已停止", "实时音频流已停止，系统默认麦克风已自动还原为真麦克风。", parent=self, duration=2800)
         else:
             try:
                 self.audio_engine.start()
+                switched = False
+                if self.config.audio.auto_switch_default_mic:
+                    switched = self.mic_guard.activate_virtual_mic(self.config.audio.input_device_name)
                 self.voice_page.set_running(True)
-                InfoBar.success("已启动", "实时变声音频流运行中。", parent=self, duration=2500)
+                msg = (
+                    "实时变声运行中，已自动将系统默认麦克风切至虚拟麦 (CABLE Output)。"
+                    if switched
+                    else "实时变声音频流运行中。"
+                )
+                InfoBar.success("已启动", msg, parent=self, duration=3000)
             except Exception as exc:
                 self.voice_page.set_running(False)
                 InfoBar.error("启动失败", str(exc), parent=self, duration=5000)
@@ -453,6 +473,7 @@ class MvoiceMainWindow(FluentWindow):
         self._timer.stop()
         self.hotkey_mgr.unregister_all()
         self.audio_engine.stop()
+        self._safe_restore_mic()
         if self.ai_engine is not None:
             self.ai_engine.unload_model(keep_base_assets=False)
         if self._preloader.isRunning():

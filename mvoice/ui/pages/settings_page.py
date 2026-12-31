@@ -158,9 +158,20 @@ class SettingsPage(ScrollArea):
         unload_row.addWidget(self.unload_dsp_sw)
         r_lay.addLayout(unload_row, 5, 0, 1, 2)
 
+        auto_mic_row = QHBoxLayout()
+        auto_mic_row.addWidget(BodyLabel("自动托管系统默认麦克风 (启动切虚拟麦，停止/退出自动还原真麦)"))
+        auto_mic_row.addStretch(1)
+        self.auto_mic_sw = SwitchButton()
+        self.auto_mic_sw.setOnText("开")
+        self.auto_mic_sw.setOffText("关")
+        self.auto_mic_sw.setChecked(config.audio.auto_switch_default_mic)
+        self.auto_mic_sw.checkedChanged.connect(lambda _: self._apply_audio_settings(silent=True))
+        auto_mic_row.addWidget(self.auto_mic_sw)
+        r_lay.addLayout(auto_mic_row, 6, 0, 1, 2)
+
         apply_audio_btn = PrimaryPushButton(FluentIcon.ACCEPT, "应用音频路由设置")
         apply_audio_btn.clicked.connect(self._apply_audio_settings)
-        r_lay.addWidget(apply_audio_btn, 6, 0)
+        r_lay.addWidget(apply_audio_btn, 7, 0)
         root.addWidget(route_card)
 
         # 3. AI Base Assets Card
@@ -343,6 +354,7 @@ class SettingsPage(ScrollArea):
         self.config.audio.block_ms = int(self.block_combo.currentData() or 128)
         self.config.audio.crossfade_ms = 22 if self.config.audio.block_ms <= 96 else 25
         self.config.audio.extra_context_ms = 220 if self.config.audio.block_ms <= 96 else 260
+        self.config.audio.auto_switch_default_mic = self.auto_mic_sw.isChecked()
         self.config.ai.unload_vram_on_dsp = self.unload_dsp_sw.isChecked()
 
         self.configChanged.emit()
