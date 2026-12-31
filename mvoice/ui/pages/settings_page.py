@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import webbrowser
 
 from PySide6.QtCore import QThread, Signal
@@ -104,9 +105,12 @@ class SettingsPage(ScrollArea):
         vb_btns = QHBoxLayout()
         self.vb_dl_btn = PrimaryPushButton(FluentIcon.LINK, "打开 VB-Cable 免费官方下载页")
         self.vb_dl_btn.clicked.connect(lambda: webbrowser.open(VB_CABLE_DOWNLOAD_URL))
+        self.win_sound_btn = PushButton(FluentIcon.VOLUME, "打开 Windows 声音设置")
+        self.win_sound_btn.clicked.connect(lambda: os.startfile("ms-settings:sound"))
         self.refresh_dev_btn = PushButton(FluentIcon.SYNC, "刷新音频设备")
         self.refresh_dev_btn.clicked.connect(self.refresh_devices)
         vb_btns.addWidget(self.vb_dl_btn)
+        vb_btns.addWidget(self.win_sound_btn)
         vb_btns.addWidget(self.refresh_dev_btn)
         vb_btns.addStretch(1)
         vb_lay.addLayout(vb_btns)
@@ -132,10 +136,15 @@ class SettingsPage(ScrollArea):
         self.mon_combo = ComboBox()
         r_lay.addWidget(self.mon_combo, 3, 1)
 
-        r_lay.addWidget(BodyLabel("AI 分块长度 (越小延迟越低，越大越稳)"), 4, 0)
+        r_lay.addWidget(BodyLabel("AI 延迟性能档位 (RTX 4060 推荐 96~128ms)"), 4, 0)
         self.block_combo = ComboBox()
-        for ms in (128, 160, 192, 256):
-            self.block_combo.addItem(f"{ms} ms", userData=ms)
+        for ms, label in (
+            (96, "极速低延迟 (96 ms · 竞技推荐)"),
+            (128, "均衡流畅 (128 ms · 日常推荐)"),
+            (160, "稳定自然 (160 ms)"),
+            (192, "高音质稳态 (192 ms)"),
+        ):
+            self.block_combo.addItem(label, userData=ms)
         self._select_combo_data(self.block_combo, config.audio.block_ms)
         r_lay.addWidget(self.block_combo, 4, 1)
 
@@ -331,7 +340,9 @@ class SettingsPage(ScrollArea):
         self.config.audio.output_device_name = next((d.name for d in self._outputs if d.id == out_id), "")
         self.config.audio.monitor_device_id = mon_id
         self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
-        self.config.audio.block_ms = int(self.block_combo.currentData() or 160)
+        self.config.audio.block_ms = int(self.block_combo.currentData() or 128)
+        self.config.audio.crossfade_ms = 22 if self.config.audio.block_ms <= 96 else 25
+        self.config.audio.extra_context_ms = 220 if self.config.audio.block_ms <= 96 else 260
         self.config.ai.unload_vram_on_dsp = self.unload_dsp_sw.isChecked()
 
         self.configChanged.emit()

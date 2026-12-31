@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from scipy.signal import butter, resample_poly, sosfilt, sosfilt_zi
@@ -110,28 +112,28 @@ class PreDspProcessor:
         self._zi: np.ndarray | None = None
         self._denoiser = StreamingSpectralDenoiser(frame_size=512)
 
-        self._vad_model = None
+        self._vad_sess = None
+        self._vad_state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._vad_ctx = np.zeros((1, 64), dtype=np.float32)
+        self._vad_sr_arr = np.array(16000, dtype=np.int64)
         self._vad_loaded = False
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._hangover_samples_left = 0
-        self._hangover_ms = 380
+        self._hangover_ms = 360
         self._last_speech_state = False
 
     def warm_up(self) -> None:
-        """Pre-load Silero VAD before opening audio streams to avoid startup latency backlog."""
+        """Pre-load Silero VAD (pure ONNX Runtime, zero PyTorch) before opening audio streams."""
         self._ensure_vad()
 
     def reset(self) -> None:
         self._zi = None
         self._denoiser.reset()
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
+        self._vad_state.fill(0.0)
+        self._vad_ctx.fill(0.0)
         self._hangover_samples_left = 0
         self._last_speech_state = False
-        if self._vad_model is not None and hasattr(self._vad_model, "reset_states"):
-            try:
-                self._vad_model.reset_states()
-            except Exception:
-                pass
 
     def _ensure_hpf(self, cutoff_hz: float) -> None:
         cutoff_hz = float(np.clip(cutoff_hz, 0.0, 300.0))
@@ -150,22 +152,36 @@ class PreDspProcessor:
             return
         self._vad_loaded = True
         try:
-            from silero_vad import load_silero_vad
+            spec = importlib.util.find_spec("silero_vad")
+            if spec is None or not spec.submodule_search_locations:
+                raise FileNotFoundError("silero_vad package not found")
+            onnx_path = Path(list(spec.submodule_search_locations)[0]) / "data" / "silero_vad.onnx"
+            if not onnx_path.exists():
+                raise FileNotFoundError(f"silero_vad.onnx not found at {onnx_path}")
 
-            self._vad_model = load_silero_vad(onnx=True)
-            logger.info("Silero VAD (ONNX CPU) loaded successfully.")
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            opts.log_severity_level = 3
+            self._vad_sess = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            logger.info("Silero VAD (pure ONNX Runtime, zero-torch) loaded successfully.")
         except Exception as exc:
             logger.warning("Silero VAD unavailable, falling back to energy gate: %s", exc)
-            self._vad_model = None
+            self._vad_sess = None
 
     def _eval_vad_prob(self, audio_48k: np.ndarray) -> float:
         self._ensure_vad()
-        if self._vad_model is None:
-            # Energy-based probability fallback
+        if self._vad_sess is None:
             level_db = rms_db(audio_48k)
             return float(np.clip((level_db + 60.0) / 35.0, 0.0, 1.0))
 
-        # Resample chunk to 16kHz for Silero VAD (512 samples = 32ms per frame)
+        # Fast decimation 48k -> 16k for VAD (take every 3rd sample after mild anti-alias or poly)
         if self.sample_rate == 48000:
             audio_16k = resample_poly(audio_48k, 1, 3).astype(np.float32)
         elif self.sample_rate != 16000:
@@ -179,13 +195,21 @@ class PreDspProcessor:
         max_prob = 0.0
         ran = False
         try:
-            import torch
-
             while self._vad_16k_buf.size >= 512:
-                frame = self._vad_16k_buf[:512]
+                frame = self._vad_16k_buf[:512].reshape(1, 512)
                 self._vad_16k_buf = self._vad_16k_buf[512:]
-                tensor = torch.from_numpy(frame)
-                prob = float(self._vad_model(tensor, 16000).item())
+                inp = np.concatenate([self._vad_ctx, frame], axis=1)
+                out, state_n = self._vad_sess.run(
+                    None,
+                    {
+                        "input": inp,
+                        "state": self._vad_state,
+                        "sr": self._vad_sr_arr,
+                    },
+                )
+                self._vad_state = state_n
+                self._vad_ctx = frame[:, -64:]
+                prob = float(out[0, 0])
                 if prob > max_prob:
                     max_prob = prob
                 ran = True

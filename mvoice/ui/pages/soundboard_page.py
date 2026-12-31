@@ -156,6 +156,10 @@ class SoundboardPage(ScrollArea):
 
     def _make_pad(self, clip: SoundboardClip) -> CardWidget:
         card = CardWidget()
+        accent = clip.color or "#3B82F6"
+        card.setStyleSheet(
+            f"CardWidget {{ border-left: 3px solid {accent}; border-radius: 8px; }}"
+        )
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)

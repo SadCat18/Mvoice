@@ -32,9 +32,9 @@ class AudioSettings:
     monitor_device_name: str = ""
     monitor_enabled: bool = False
     sample_rate: int = 48000
-    block_ms: int = 160
-    crossfade_ms: int = 35
-    extra_context_ms: int = 400
+    block_ms: int = 128
+    crossfade_ms: int = 25
+    extra_context_ms: int = 260
     input_gain_db: float = 6.0
     output_gain_db: float = 0.0
     monitor_gain_db: float = -3.0

@@ -33,10 +33,10 @@ class DspEffectChain:
             [self._formant_chest, self._formant_body, self._formant_air]
         )
         self._dsp_sola = SolaStitcher(
-            crossfade_samples=int(sample_rate * 0.020),
-            search_samples=int(sample_rate * 0.010),
+            crossfade_samples=int(sample_rate * 0.015),
+            search_samples=int(sample_rate * 0.008),
         )
-        self._pitch_ctx = np.zeros(int(sample_rate * 0.25), dtype=np.float32)
+        self._pitch_ctx = np.zeros(int(sample_rate * 0.14), dtype=np.float32)
 
         # Shared post-processing chain (runs after both AI & Pure DSP)
         self._eq_low = LowShelfFilter(cutoff_frequency_hz=220.0, gain_db=0.0)
@@ -90,7 +90,7 @@ class DspEffectChain:
                     self._pitch_ctx[:-n] = self._pitch_ctx[n:]
                     self._pitch_ctx[-n:] = x
                 need = n + self._dsp_sola.crossfade_samples + self._dsp_sola.search_samples
-                win_len = min(self._pitch_ctx.size, max(need + int(self.sample_rate * 0.04), need))
+                win_len = min(self._pitch_ctx.size, max(need + int(self.sample_rate * 0.025), need))
                 window = self._pitch_ctx[-win_len:]
                 shifted = np.asarray(
                     self._pitch(window, self.sample_rate, reset=True), dtype=np.float32

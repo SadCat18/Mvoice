@@ -1,4 +1,4 @@
-"""Real-time Voice Console page: start/stop, AI/DSP mode, presets, and live mixer."""
+"""Real-time Voice Console page: start/stop, AI/DSP mode, filtered preset cards, and live mixer."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     FluentIcon,
-    InfoBar,
     PrimaryPushButton,
     PushButton,
     ScrollArea,
@@ -57,7 +56,8 @@ class _LabeledSlider(QWidget):
 
         hdr = QHBoxLayout()
         self.title_lbl = BodyLabel(title)
-        self.val_lbl = CaptionLabel("")
+        self.val_lbl = QLabel("")
+        self.val_lbl.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 600;")
         hdr.addWidget(self.title_lbl)
         hdr.addStretch(1)
         hdr.addWidget(self.val_lbl)
@@ -75,7 +75,11 @@ class _LabeledSlider(QWidget):
         if abs(self._step) >= 1.0:
             txt = f"{val:.0f}{self._unit}"
         elif abs(self._step) >= 0.1:
-            txt = f"{val:+.1f}{self._unit}" if self._unit in (" 半音", " dB") else f"{val:.1f}{self._unit}"
+            txt = (
+                f"{val:+.1f}{self._unit}"
+                if self._unit in (" 半音", " dB")
+                else f"{val:.1f}{self._unit}"
+            )
         else:
             txt = f"{val:.2f}{self._unit}"
         self.val_lbl.setText(txt)
@@ -101,6 +105,7 @@ class VoicePage(ScrollArea):
     modeSwitchRequested = Signal(str)  # "ai" | "dsp"
     presetSelected = Signal(str)  # preset id
     importRvcRequested = Signal(str, str)  # pth_path, index_path
+    savePresetTweaksRequested = Signal()
     unloadVramRequested = Signal()
     deletePresetRequested = Signal(str)
     configChanged = Signal()
@@ -108,6 +113,7 @@ class VoicePage(ScrollArea):
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.config = config
+        self._filter_mode = "all"
         self.setObjectName("voicePage")
         self.setWidgetResizable(True)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -117,23 +123,23 @@ class VoicePage(ScrollArea):
         self.setWidget(container)
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(24, 20, 24, 24)
-        root.setSpacing(16)
+        root.setContentsMargins(24, 18, 24, 24)
+        root.setSpacing(14)
 
-        # Header + Hero Controls
+        # Header + Hero CTA
         hdr = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
         title_box.addWidget(TitleLabel("实时变声控制台"))
         title_box.addWidget(
-            CaptionLabel("RVC v2 AI 音色转换 + 零显存纯 DSP 兜底 + Silero VAD 静音省卡")
+            CaptionLabel("RVC v2 CUDA FP16 实时音色 + 40ms 零显存纯 DSP 兜底 + 纯 ONNX Silero VAD")
         )
         hdr.addLayout(title_box)
         hdr.addStretch(1)
 
         self.start_btn = PrimaryPushButton(FluentIcon.PLAY, "启动实时变声")
-        self.start_btn.setFixedHeight(40)
-        self.start_btn.setMinimumWidth(150)
+        self.start_btn.setFixedHeight(42)
+        self.start_btn.setMinimumWidth(164)
         self.start_btn.clicked.connect(self.startStopRequested.emit)
         hdr.addWidget(self.start_btn)
         root.addLayout(hdr)
@@ -145,19 +151,22 @@ class VoicePage(ScrollArea):
         # Quick Toggle Strip
         quick_card = CardWidget()
         q_lay = QHBoxLayout(quick_card)
-        q_lay.setContentsMargins(16, 12, 16, 12)
-        q_lay.setSpacing(18)
+        q_lay.setContentsMargins(18, 12, 18, 12)
+        q_lay.setSpacing(16)
 
-        self.voice_switch = SwitchButton("变声生效")
-        self.voice_switch.setOnText("变声已开启")
+        q_lay.addWidget(BodyLabel("变声"))
+        self.voice_switch = SwitchButton()
+        self.voice_switch.setOnText("已开启")
         self.voice_switch.setOffText("原声直通")
         self.voice_switch.setChecked(True)
         self.voice_switch.checkedChanged.connect(self.voiceToggleRequested.emit)
         q_lay.addWidget(self.voice_switch)
 
-        self.monitor_switch = SwitchButton("耳机监听")
-        self.monitor_switch.setOnText("监听已开")
-        self.monitor_switch.setOffText("监听关闭")
+        q_lay.addSpacing(8)
+        q_lay.addWidget(BodyLabel("耳返监听"))
+        self.monitor_switch = SwitchButton()
+        self.monitor_switch.setOnText("开")
+        self.monitor_switch.setOffText("关")
         self.monitor_switch.setChecked(config.audio.monitor_enabled)
         self.monitor_switch.checkedChanged.connect(self.monitorToggleRequested.emit)
         q_lay.addWidget(self.monitor_switch)
@@ -166,19 +175,32 @@ class VoicePage(ScrollArea):
 
         self.mode_segment = SegmentedWidget()
         self.mode_segment.addItem("ai", "AI 音色模式", lambda: self.modeSwitchRequested.emit("ai"))
-        self.mode_segment.addItem("dsp", "纯 DSP 零显存 (3A省卡)", lambda: self.modeSwitchRequested.emit("dsp"))
+        self.mode_segment.addItem(
+            "dsp", "纯 DSP 零显存 (3A省卡)", lambda: self.modeSwitchRequested.emit("dsp")
+        )
         self.unload_btn = PushButton(FluentIcon.DELETE, "释放显存")
         self.unload_btn.clicked.connect(self.unloadVramRequested.emit)
         q_lay.addWidget(self.mode_segment)
         q_lay.addWidget(self.unload_btn)
         root.addWidget(quick_card)
 
-        # Voice Presets & RVC Models Section
+        # Voice Presets Section with Filter Tabs
         preset_hdr = QHBoxLayout()
-        preset_hdr.addWidget(SubtitleLabel("音色预设与 RVC 模型"))
+        preset_hdr.addWidget(SubtitleLabel("音色库与预设"))
+        preset_hdr.addSpacing(12)
+        self.filter_seg = SegmentedWidget()
+        self.filter_seg.addItem("all", "全部", lambda: self._set_filter("all"))
+        self.filter_seg.addItem("ai", "AI RVC", lambda: self._set_filter("ai"))
+        self.filter_seg.addItem("dsp", "纯 DSP", lambda: self._set_filter("dsp"))
+        self.filter_seg.setCurrentItem("all")
+        preset_hdr.addWidget(self.filter_seg)
         preset_hdr.addStretch(1)
-        self.import_btn = PrimaryPushButton(FluentIcon.ADD, "导入 RVC 模型 (.pth)")
+
+        self.save_tweak_btn = PushButton(FluentIcon.SAVE, "保存当前调音")
+        self.save_tweak_btn.clicked.connect(self.savePresetTweaksRequested.emit)
+        self.import_btn = PrimaryPushButton(FluentIcon.ADD, "导入 RVC 模型")
         self.import_btn.clicked.connect(self._on_import_rvc)
+        preset_hdr.addWidget(self.save_tweak_btn)
         preset_hdr.addWidget(self.import_btn)
         root.addLayout(preset_hdr)
 
@@ -192,33 +214,32 @@ class VoicePage(ScrollArea):
         mixer_row = QHBoxLayout()
         mixer_row.setSpacing(14)
 
-        # Left Card: Pitch / AI / Tone
         left_card = CardWidget()
         l_lay = QVBoxLayout(left_card)
-        l_lay.setContentsMargins(16, 14, 16, 14)
+        l_lay.setContentsMargins(18, 16, 18, 16)
         l_lay.setSpacing(10)
         l_lay.addWidget(StrongBodyLabel("音色与变调调节"))
 
         self.pitch_slider = _LabeledSlider(
-            "音高偏移 (Pitch)", -12.0, 12.0, 0.5, config.dsp.pitch_semitones, " 半音"
+            "音高偏移 (男变女建议 +8~+12)", -12.0, 12.0, 0.5, config.dsp.pitch_semitones, " 半音"
         )
         self.pitch_slider.valueChangedFloat.connect(self._set_pitch)
         l_lay.addWidget(self.pitch_slider)
 
         self.formant_slider = _LabeledSlider(
-            "共振峰/明亮度 (纯 DSP)", -1.0, 1.0, 0.05, config.dsp.formant_shift
+            "共振峰/明亮度 (纯 DSP 生效)", -1.0, 1.0, 0.05, config.dsp.formant_shift
         )
         self.formant_slider.valueChangedFloat.connect(self._set_formant)
         l_lay.addWidget(self.formant_slider)
 
         self.index_slider = _LabeledSlider(
-            "RVC 检索权重 (Index Rate)", 0.0, 1.0, 0.05, config.ai.index_rate
+            "RVC 音色检索权重 (Index Rate)", 0.0, 1.0, 0.05, config.ai.index_rate
         )
         self.index_slider.valueChangedFloat.connect(self._set_index_rate)
         l_lay.addWidget(self.index_slider)
 
         self.protect_slider = _LabeledSlider(
-            "清辅音保护 (Protect)", 0.0, 0.5, 0.02, config.ai.protect
+            "清辅音/呼吸保护 (Protect)", 0.0, 0.5, 0.02, config.ai.protect
         )
         self.protect_slider.valueChangedFloat.connect(self._set_protect)
         l_lay.addWidget(self.protect_slider)
@@ -230,16 +251,15 @@ class VoicePage(ScrollArea):
         l_lay.addWidget(self.reverb_slider)
         mixer_row.addWidget(left_card, 1)
 
-        # Right Card: Noise Suppression / VAD / Gains
         right_card = CardWidget()
         r_lay = QVBoxLayout(right_card)
-        r_lay.setContentsMargins(16, 14, 16, 14)
+        r_lay.setContentsMargins(18, 16, 18, 16)
         r_lay.setSpacing(10)
-        r_lay.addWidget(StrongBodyLabel("降噪、静音门控与增益"))
+        r_lay.addWidget(StrongBodyLabel("降噪、静音省卡与增益"))
 
         sw_row = QHBoxLayout()
         sw_row.setSpacing(10)
-        sw_row.addWidget(BodyLabel("AI/频谱降噪"))
+        sw_row.addWidget(BodyLabel("频谱降噪"))
         self.denoise_sw = SwitchButton()
         self.denoise_sw.setOnText("开")
         self.denoise_sw.setOffText("关")
@@ -263,7 +283,7 @@ class VoicePage(ScrollArea):
         r_lay.addWidget(self.denoise_slider)
 
         self.vad_slider = _LabeledSlider(
-            "VAD 触发灵敏度阈值", 0.1, 0.9, 0.05, config.dsp.vad_threshold
+            "VAD 触发灵敏度 (越小越灵敏)", 0.1, 0.9, 0.05, config.dsp.vad_threshold
         )
         self.vad_slider.valueChangedFloat.connect(self._set_vad_threshold)
         r_lay.addWidget(self.vad_slider)
@@ -292,6 +312,10 @@ class VoicePage(ScrollArea):
 
         self.rebuild_presets()
         self.refresh_mode_buttons()
+
+    def _set_filter(self, mode: str) -> None:
+        self._filter_mode = mode
+        self.rebuild_presets()
 
     def set_running(self, running: bool) -> None:
         if running:
@@ -322,8 +346,13 @@ class VoicePage(ScrollArea):
             if w is not None:
                 w.deleteLater()
 
+        filtered = [
+            p
+            for p in self.config.presets
+            if self._filter_mode == "all" or p.mode == self._filter_mode
+        ]
         cols = 4
-        for idx, preset in enumerate(self.config.presets):
+        for idx, preset in enumerate(filtered):
             card = self._make_preset_card(preset)
             self.preset_grid.addWidget(card, idx // cols, idx % cols)
 
@@ -331,39 +360,53 @@ class VoicePage(ScrollArea):
         card = CardWidget()
         is_active = preset.id == self.config.active_preset_id
         if is_active:
+            border = "#A855F7" if preset.mode == "ai" else "#3B82F6"
+            bg = "rgba(168,85,247,0.14)" if preset.mode == "ai" else "rgba(59,130,246,0.14)"
             card.setStyleSheet(
-                "CardWidget { border: 1.5px solid #3B82F6; background-color: rgba(59,130,246,0.14); border-radius: 8px; }"
+                f"CardWidget {{ border: 1.5px solid {border}; background-color: {bg}; border-radius: 10px; }}"
             )
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
 
         top = QHBoxLayout()
         badge = QLabel("AI RVC" if preset.mode == "ai" else "纯 DSP")
         badge.setStyleSheet(
-            "background-color: rgba(168,85,247,0.28); color: #E9D5FF; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 600;"
+            "background-color: rgba(168,85,247,0.28); color: #E9D5FF; padding: 2px 8px; border-radius: 8px; font-size: 10px; font-weight: 700;"
             if preset.mode == "ai"
-            else "background-color: rgba(34,197,94,0.22); color: #BBF7D0; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 600;"
+            else "background-color: rgba(16,185,129,0.24); color: #A7F3D0; padding: 2px 8px; border-radius: 8px; font-size: 10px; font-weight: 700;"
         )
         top.addWidget(badge)
         top.addStretch(1)
         if preset.hotkey:
-            hk = CaptionLabel(preset.hotkey)
+            hk = QLabel(preset.hotkey)
+            hk.setStyleSheet(
+                "background-color: rgba(255,255,255,0.08); color: #94A3B8; padding: 2px 6px; border-radius: 5px; font-size: 10px;"
+            )
             top.addWidget(hk)
         lay.addLayout(top)
 
         lay.addWidget(StrongBodyLabel(preset.name))
-        meta = CaptionLabel(f"音高 {preset.pitch_semitones:+.1f} | 混响 {int(preset.reverb_wet * 100)}%")
+        meta = CaptionLabel(
+            f"音高 {preset.pitch_semitones:+.1f}  ·  混响 {int(preset.reverb_wet * 100)}%"
+        )
         lay.addWidget(meta)
 
         btns = QHBoxLayout()
-        use_btn = PushButton("启用" if not is_active else "当前使用")
+        btns.setSpacing(6)
+        if is_active:
+            use_btn = PrimaryPushButton(FluentIcon.ACCEPT, "使用中")
+        else:
+            use_btn = PushButton("启用")
         use_btn.clicked.connect(lambda _=False, pid=preset.id: self.presetSelected.emit(pid))
         btns.addWidget(use_btn, 1)
+
         if not preset.id.startswith("dsp-"):
-            del_btn = PushButton("删")
-            del_btn.setFixedWidth(36)
-            del_btn.clicked.connect(lambda _=False, pid=preset.id: self.deletePresetRequested.emit(pid))
+            del_btn = PushButton(FluentIcon.DELETE, "")
+            del_btn.setFixedWidth(34)
+            del_btn.clicked.connect(
+                lambda _=False, pid=preset.id: self.deletePresetRequested.emit(pid)
+            )
             btns.addWidget(del_btn)
         lay.addLayout(btns)
         return card
@@ -374,7 +417,6 @@ class VoicePage(ScrollArea):
         )
         if not pth:
             return
-        # Auto-look for matching .index in the same folder
         pth_path = Path(pth)
         candidates = list(pth_path.parent.glob("*.index"))
         index_path = ""
@@ -382,7 +424,10 @@ class VoicePage(ScrollArea):
             index_path = str(candidates[0])
         elif len(candidates) > 1:
             idx_file, _ = QFileDialog.getOpenFileName(
-                self, "可选：选择配套特征索引 (.index)，取消则跳过", str(pth_path.parent), "FAISS 索引 (*.index)"
+                self,
+                "可选：选择配套特征索引 (.index)，取消则跳过",
+                str(pth_path.parent),
+                "FAISS 索引 (*.index)",
             )
             index_path = idx_file
         self.importRvcRequested.emit(pth, index_path)

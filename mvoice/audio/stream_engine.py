@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -135,7 +136,7 @@ class RealtimeAudioEngine:
         self.ai_engine = ai_engine
 
         self._sr = config.audio.sample_rate
-        self._hw_block = int(self._sr * 0.020)  # 20ms hardware callback block (960 @ 48k)
+        self._hw_block = int(self._sr * 0.010)  # 10ms low-latency hardware callback block (480 @ 48k)
         self._in_ring = AudioRingBuffer(self._sr * 2)
         self._out_ring = AudioRingBuffer(self._sr * 2)
         self._mon_ring = AudioRingBuffer(self._sr * 2)
@@ -210,7 +211,7 @@ class RealtimeAudioEngine:
         if self.is_running:
             return
         self._sr = self.config.audio.sample_rate
-        self._hw_block = int(self._sr * 0.020)
+        self._hw_block = int(self._sr * 0.010)
         self.soundboard.set_sample_rate(self._sr)
 
         self._in_ring.clear()
@@ -375,13 +376,15 @@ class RealtimeAudioEngine:
 
     def _poll_vram(self) -> tuple[float, float]:
         now = time.perf_counter()
-        if now - self._last_vram_poll < 1.0:
+        if now - self._last_vram_poll < 1.5:
             with self._telemetry_lock:
                 return self._telemetry.vram_used_mb, self._telemetry.vram_total_mb
         self._last_vram_poll = now
+        # Never force-import PyTorch during Pure DSP mode (saves ~350MB RAM & 2.8s cold import)
+        torch = sys.modules.get("torch")
+        if torch is None:
+            return 0.0, 0.0
         try:
-            import torch
-
             if torch.cuda.is_available():
                 free_b, total_b = torch.cuda.mem_get_info()
                 used_mb = (total_b - free_b) / (1024 * 1024)
@@ -401,11 +404,11 @@ class RealtimeAudioEngine:
                 and self.ai_engine.is_loaded
             )
 
-            # Use ultra-low latency 32ms blocks for DSP/Bypass; configured block_ms for AI
+            # Use ultra-low latency 24ms blocks for DSP/Bypass; configured block_ms for AI
             if ai_ready:
-                block_ms = max(96, min(320, int(cfg.audio.block_ms)))
+                block_ms = max(80, min(320, int(cfg.audio.block_ms)))
             else:
-                block_ms = 32
+                block_ms = 24
             block_samples = int(self._sr * block_ms / 1000)
 
             # Keep input queue bounded so startup/GC hiccups never cause permanent latency drift

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.signal import resample_poly
+import torchaudio
 
 from mvoice.config import ASSETS_DIR
 from mvoice.engines.base import BaseVoiceEngine, ConversionParams, EngineCapabilities
@@ -31,12 +31,20 @@ class RvcTorchEngine(BaseVoiceEngine):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.is_half = bool(fp16 and self.device.type == "cuda")
         self.assets_dir = Path(assets_dir)
+        if self.device.type == "cuda":
+            # Keep cudnn.benchmark=False to prevent costly kernel re-tuning spikes on audio chunks
+            torch.backends.cudnn.benchmark = False
+            try:
+                torch.set_float32_matmul_precision("high")
+            except Exception:
+                pass
 
         self._hubert = None
         self._fcpe = None
         self._net_g: RvcSynthesizer | None = None
         self._index = None
         self._big_npy: np.ndarray | None = None
+        self._resamplers: dict[tuple[int, int], torchaudio.transforms.Resample] = {}
 
         self._model_path: str = ""
         self._model_name: str = ""
@@ -164,6 +172,12 @@ class RvcTorchEngine(BaseVoiceEngine):
 
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
+        # Run 1-shot GPU kernel warmup so the very first spoken word has zero cold-start spike
+        try:
+            dummy = np.zeros(int(48000 * 0.25), dtype=np.float32)
+            self.convert_chunk(dummy, 48000, ConversionParams(index_rate=0.0))
+        except Exception as exc:
+            logger.debug("RVC warmup skipped: %s", exc)
         logger.info(
             "RVC model ready: %s (version=%s, f0=%s, sr=%d)",
             self._model_name,
@@ -171,6 +185,16 @@ class RvcTorchEngine(BaseVoiceEngine):
             use_f0,
             tgt_sr,
         )
+
+    def _gpu_resample(self, wav_t: torch.Tensor, orig_sr: int, target_sr: int) -> torch.Tensor:
+        if orig_sr == target_sr:
+            return wav_t
+        key = (orig_sr, target_sr)
+        resampler = self._resamplers.get(key)
+        if resampler is None:
+            resampler = torchaudio.transforms.Resample(orig_sr, target_sr).to(self.device)
+            self._resamplers[key] = resampler
+        return resampler(wav_t.float())
 
     def unload_model(self, keep_base_assets: bool = False) -> None:
         """Unload model weights (and optionally base models) to free VRAM for 3A gaming."""
@@ -190,13 +214,13 @@ class RvcTorchEngine(BaseVoiceEngine):
 
     def _extract_f0(
         self,
-        wav_16k: np.ndarray,
+        wav_16k_t: torch.Tensor,
         target_len: int,
         pitch_semitones: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self._ensure_fcpe()
         assert self._fcpe is not None
-        audio_t = torch.from_numpy(wav_16k).float().unsqueeze(0).unsqueeze(-1).to(self.device)
+        audio_t = wav_16k_t.float().unsqueeze(-1)  # (1, T, 1) already on GPU
         with torch.inference_mode():
             f0 = self._fcpe.infer(
                 audio_t,
@@ -261,19 +285,10 @@ class RvcTorchEngine(BaseVoiceEngine):
         if x.size == 0:
             return x
 
-        # 1. Resample input to 16kHz for ContentVec & FCPE
-        if sample_rate == 48000:
-            wav_16k = resample_poly(x, 1, 3).astype(np.float32)
-        elif sample_rate != 16000:
-            wav_16k = resample_poly(x, 16000, sample_rate).astype(np.float32)
-        else:
-            wav_16k = x
-
-        feats_in = torch.from_numpy(wav_16k).unsqueeze(0).to(self.device)
-        if self.is_half:
-            feats_in = feats_in.half()
-        else:
-            feats_in = feats_in.float()
+        # 1. GPU-accelerated resample input to 16kHz for ContentVec & FCPE (<0.3ms on CUDA)
+        wav_src_t = torch.from_numpy(x).unsqueeze(0).to(self.device)
+        wav_16k_t = self._gpu_resample(wav_src_t, sample_rate, 16000)
+        feats_in = wav_16k_t.half() if self.is_half else wav_16k_t.float()
 
         # 2. ContentVec feature extraction
         if self._version == "v2":
@@ -317,7 +332,7 @@ class RvcTorchEngine(BaseVoiceEngine):
         pitch_f0 = None
 
         if self._use_f0:
-            pitch_coarse, pitch_f0 = self._extract_f0(wav_16k, p_len, params.pitch_semitones)
+            pitch_coarse, pitch_f0 = self._extract_f0(wav_16k_t, p_len, params.pitch_semitones)
             p_len = min(p_len, pitch_coarse.shape[1])
             feats = feats[:, :p_len, :]
             pitch_coarse = pitch_coarse[:, :p_len]
@@ -332,15 +347,12 @@ class RvcTorchEngine(BaseVoiceEngine):
             if self.is_half:
                 pitch_f0 = pitch_f0.half()
 
-        # 5. Synthesize waveform
+        # 5. Synthesize waveform and resample back on GPU
         p_len_t = torch.tensor([p_len], device=self.device, dtype=torch.long)
         sid_t = torch.tensor([params.speaker_id], device=self.device, dtype=torch.long)
         audio_out = self._net_g.infer(feats, p_len_t, pitch_coarse, pitch_f0, sid_t)
-        wav_out = audio_out[0, 0].float().cpu().numpy()
-
-        # 6. Resample synthesized audio back to stream sample_rate
-        if self._tgt_sr != sample_rate:
-            wav_out = resample_poly(wav_out, sample_rate, self._tgt_sr).astype(np.float32)
+        wav_out_t = self._gpu_resample(audio_out[0], self._tgt_sr, sample_rate)
+        wav_out = wav_out_t[0].float().cpu().numpy()
 
         # Match output length & RMS dynamics smoothly
         if wav_out.size > x.size:

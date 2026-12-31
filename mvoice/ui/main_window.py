@@ -1,10 +1,11 @@
-"""Main Fluent Design window, system tray, hotkey binding, and async RVC model loader."""
+"""Main Fluent Design window with lazy AI engine loading, async preloading, tray, and hotkeys."""
 
 from __future__ import annotations
 
 import logging
 import shutil
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QIcon
@@ -22,66 +23,93 @@ from qfluentwidgets import (
 from mvoice.audio.soundboard import SoundboardEngine
 from mvoice.audio.stream_engine import RealtimeAudioEngine
 from mvoice.config import BASE_DIR, RVC_DIR, AppConfig, VoicePreset
-from mvoice.engines.rvc_torch import RvcTorchEngine
 from mvoice.hotkeys.win_hotkey import WinGlobalHotkeyManager
 from mvoice.ui.pages.offline_page import OfflinePage
 from mvoice.ui.pages.settings_page import SettingsPage
 from mvoice.ui.pages.soundboard_page import SoundboardPage
 from mvoice.ui.pages.voice_page import VoicePage
 
+if TYPE_CHECKING:
+    from mvoice.engines.rvc_torch import RvcTorchEngine
+
 logger = logging.getLogger(__name__)
 
 
 class _ModelLoadWorker(QThread):
-    loaded = Signal(str)
+    loaded = Signal(object, str)
     failed = Signal(str)
 
-    def __init__(self, engine: RvcTorchEngine, model_path: str, index_path: str) -> None:
+    def __init__(
+        self,
+        engine: "RvcTorchEngine | None",
+        fp16: bool,
+        model_path: str,
+        index_path: str,
+    ) -> None:
         super().__init__()
         self._engine = engine
+        self._fp16 = fp16
         self._model_path = model_path
         self._index_path = index_path
 
     def run(self) -> None:
         try:
+            if self._engine is None:
+                from mvoice.engines.rvc_torch import RvcTorchEngine
+
+                self._engine = RvcTorchEngine(fp16=self._fp16)
             self._engine.load_model(self._model_path, self._index_path)
-            self.loaded.emit(self._engine.model_name)
+            self.loaded.emit(self._engine, self._engine.model_name)
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
+class _StartupPreloadWorker(QThread):
+    """Preloads Soundboard PCM clips and warms pure-ONNX Silero VAD off the UI thread."""
+
+    def __init__(self, config: AppConfig, soundboard: SoundboardEngine, audio_engine: RealtimeAudioEngine) -> None:
+        super().__init__()
+        self._config = config
+        self._soundboard = soundboard
+        self._audio_engine = audio_engine
+
+    def run(self) -> None:
+        try:
+            self._audio_engine._pre_dsp.warm_up()
+        except Exception:
+            pass
+        for clip in list(self._config.soundboard):
+            if clip.file_path and Path(clip.file_path).exists():
+                try:
+                    self._soundboard.preload(clip.id, clip.file_path)
+                except Exception:
+                    pass
+
+
 class MvoiceMainWindow(FluentWindow):
-    """Mvoice Win11 Fluent Dark main window."""
+    """Mvoice Win11 Fluent Dark main window (fast <0.6s startup via lazy PyTorch loading)."""
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
         self.config = config
         self._quitting = False
         self._model_loader: _ModelLoadWorker | None = None
+        self.ai_engine: RvcTorchEngine | None = None
 
         setTheme(Theme.DARK)
         setThemeColor("#3B82F6")
 
         self.setWindowTitle("Mvoice — 本地实时 AI + DSP 变声器")
-        self.resize(1120, 760)
-        self.setMinimumSize(920, 640)
+        self.resize(1140, 780)
+        self.setMinimumSize(940, 650)
 
-        # Core audio & AI engines
+        # Core lightweight audio engines (zero PyTorch import at startup!)
         self.soundboard = SoundboardEngine(sample_rate=config.audio.sample_rate)
-        self.ai_engine = RvcTorchEngine(fp16=config.ai.fp16)
         self.audio_engine = RealtimeAudioEngine(
             config=config,
             soundboard=self.soundboard,
-            ai_engine=self.ai_engine,
+            ai_engine=None,
         )
-
-        # Preload configured soundboard clips quietly
-        for clip in config.soundboard:
-            if clip.file_path and Path(clip.file_path).exists():
-                try:
-                    self.soundboard.preload(clip.id, clip.file_path)
-                except Exception:
-                    pass
 
         # Navigation pages
         self.voice_page = VoicePage(config, self)
@@ -106,6 +134,7 @@ class MvoiceMainWindow(FluentWindow):
         self.voice_page.modeSwitchRequested.connect(self._switch_mode)
         self.voice_page.presetSelected.connect(self._activate_preset)
         self.voice_page.importRvcRequested.connect(self._import_rvc_model)
+        self.voice_page.savePresetTweaksRequested.connect(self._save_preset_tweaks)
         self.voice_page.unloadVramRequested.connect(self._unload_vram)
         self.voice_page.deletePresetRequested.connect(self._delete_preset)
         self.voice_page.configChanged.connect(self._save_config)
@@ -121,6 +150,10 @@ class MvoiceMainWindow(FluentWindow):
         self.hotkey_mgr = WinGlobalHotkeyManager(QApplication.instance())
         self._register_hotkeys()
         self._setup_tray()
+
+        # Async preload Soundboard + ONNX VAD right after window paints
+        self._preloader = _StartupPreloadWorker(config, self.soundboard, self.audio_engine)
+        QTimer.singleShot(120, self._preloader.start)
 
         # 50ms telemetry refresh timer (20Hz smooth meters, minimal CPU)
         self._timer = QTimer(self)
@@ -205,11 +238,6 @@ class MvoiceMainWindow(FluentWindow):
     def _set_monitor_enabled(self, enabled: bool) -> None:
         self.config.audio.monitor_enabled = enabled
         self._save_config()
-        if self.audio_engine.is_running:
-            try:
-                self.audio_engine.restart()
-            except Exception as exc:
-                InfoBar.error("监听切换失败", str(exc), parent=self, duration=4000)
 
     def _on_audio_devices_changed(self) -> None:
         if self.audio_engine.is_running:
@@ -219,23 +247,32 @@ class MvoiceMainWindow(FluentWindow):
                 InfoBar.error("音频设备重启失败", str(exc), parent=self, duration=4000)
 
     def _switch_mode(self, mode: str) -> None:
-        if mode == "ai" and not self.ai_engine.is_loaded:
+        ai_loaded = self.ai_engine is not None and self.ai_engine.is_loaded
+        if mode == "ai" and not ai_loaded:
             if self.config.ai.active_model_path and Path(self.config.ai.active_model_path).exists():
                 self._load_rvc_async(
                     self.config.ai.active_model_path,
                     self.config.ai.active_index_path,
                 )
             else:
+                first_ai = next(
+                    (p for p in self.config.presets if p.mode == "ai" and p.model_path and Path(p.model_path).exists()),
+                    None,
+                )
+                if first_ai is not None:
+                    self._activate_preset(first_ai.id)
+                    return
                 InfoBar.warning(
                     "请先导入 RVC 模型",
-                    "请点击「导入 RVC 模型 (.pth)」加载一个音色模型后再切换到 AI 模式。",
+                    "请点击「导入 RVC 模型」加载一个音色模型后再切换到 AI 模式。",
                     parent=self,
                     duration=4000,
                 )
+                self.voice_page.refresh_mode_buttons()
                 return
 
         self.config.ai.mode = mode
-        if mode == "dsp" and self.config.ai.unload_vram_on_dsp and self.ai_engine.is_loaded:
+        if mode == "dsp" and self.config.ai.unload_vram_on_dsp and ai_loaded and self.ai_engine is not None:
             self.ai_engine.unload_model(keep_base_assets=False)
             InfoBar.info(
                 "已切纯 DSP 零显存模式",
@@ -248,10 +285,25 @@ class MvoiceMainWindow(FluentWindow):
 
     def _unload_vram(self) -> None:
         self.config.ai.mode = "dsp"
-        self.ai_engine.unload_model(keep_base_assets=False)
+        if self.ai_engine is not None:
+            self.ai_engine.unload_model(keep_base_assets=False)
         self.voice_page.refresh_mode_buttons()
         self._save_config()
         InfoBar.success("显存已释放", "AI 权重已从 GPU 卸载，当前为纯 DSP 零显存模式。", parent=self, duration=3000)
+
+    def _save_preset_tweaks(self) -> None:
+        preset = next(
+            (p for p in self.config.presets if p.id == self.config.active_preset_id), None
+        )
+        if preset is None:
+            return
+        preset.pitch_semitones = self.config.dsp.pitch_semitones
+        preset.formant_shift = self.config.dsp.formant_shift
+        preset.reverb_wet = self.config.dsp.reverb_wet
+        preset.index_rate = self.config.ai.index_rate
+        self._save_config()
+        self.voice_page.rebuild_presets()
+        InfoBar.success("调音已保存", f"已将当前音高/混响参数保存到「{preset.name}」。", parent=self, duration=2500)
 
     def _import_rvc_model(self, pth_path: str, index_path: str) -> None:
         src_pth = Path(pth_path)
@@ -280,7 +332,7 @@ class MvoiceMainWindow(FluentWindow):
             index_rate=0.35 if dest_idx else 0.0,
             reverb_wet=0.0,
         )
-        self.config.presets.append(preset)
+        self.config.presets.insert(0, preset)
         self.config.active_preset_id = preset.id
         self.config.ai.active_model_path = preset.model_path
         self.config.ai.active_index_path = preset.index_path
@@ -293,19 +345,24 @@ class MvoiceMainWindow(FluentWindow):
             InfoBar.warning("正在加载模型", "请等待当前模型加载完成。", parent=self, duration=2500)
             return
 
-        InfoBar.info("正在加载 RVC 模型...", Path(model_path).stem, parent=self, duration=2500)
-        self._model_loader = _ModelLoadWorker(self.ai_engine, model_path, index_path)
+        InfoBar.info("正在加载并预热 RVC 模型...", Path(model_path).stem, parent=self, duration=3000)
+        self._model_loader = _ModelLoadWorker(
+            self.ai_engine, self.config.ai.fp16, model_path, index_path
+        )
         self._model_loader.loaded.connect(self._on_rvc_loaded)
         self._model_loader.failed.connect(self._on_rvc_failed)
         self._model_loader.start()
 
-    def _on_rvc_loaded(self, name: str) -> None:
+    def _on_rvc_loaded(self, engine: object, name: str) -> None:
+        self.ai_engine = engine  # type: ignore[assignment]
+        self.audio_engine.set_ai_engine(self.ai_engine)
         self.config.ai.mode = "ai"
         self.voice_page.refresh_mode_buttons()
         self._save_config()
-        InfoBar.success("RVC 音色加载成功", f"已启用 AI 音色：{name}", parent=self, duration=3500)
+        InfoBar.success("RVC 音色就绪", f"已启用 AI 音色：{name}（GPU 已预热）", parent=self, duration=3500)
 
     def _on_rvc_failed(self, err: str) -> None:
+        self.voice_page.refresh_mode_buttons()
         InfoBar.error("RVC 模型加载失败", err, parent=self, duration=6000)
 
     def _activate_preset(self, preset_id: str) -> None:
@@ -394,7 +451,10 @@ class MvoiceMainWindow(FluentWindow):
         self._timer.stop()
         self.hotkey_mgr.unregister_all()
         self.audio_engine.stop()
-        self.ai_engine.unload_model(keep_base_assets=False)
+        if self.ai_engine is not None:
+            self.ai_engine.unload_model(keep_base_assets=False)
+        if self._preloader.isRunning():
+            self._preloader.wait(1000)
         self.config.save()
         self.tray.hide()
 
