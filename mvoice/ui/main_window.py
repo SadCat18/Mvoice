@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 from qfluentwidgets import (
     FluentIcon,
@@ -21,7 +21,7 @@ from qfluentwidgets import (
 
 from mvoice.audio.soundboard import SoundboardEngine
 from mvoice.audio.stream_engine import RealtimeAudioEngine
-from mvoice.config import RVC_DIR, AppConfig, VoicePreset
+from mvoice.config import BASE_DIR, RVC_DIR, AppConfig, VoicePreset
 from mvoice.engines.rvc_torch import RvcTorchEngine
 from mvoice.hotkeys.win_hotkey import WinGlobalHotkeyManager
 from mvoice.ui.pages.offline_page import OfflinePage
@@ -128,11 +128,21 @@ class MvoiceMainWindow(FluentWindow):
         self._timer.timeout.connect(self._refresh_telemetry)
         self._timer.start()
 
+    def _load_app_icon(self) -> QIcon:
+        for rel in ("mvoice/assets/mvoice.ico", "mvoice/assets/mvoice.png"):
+            p = BASE_DIR / rel
+            if p.exists():
+                return QIcon(str(p))
+        return self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume)
+
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(self)
-        icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume)
+        icon = self._load_app_icon()
         self.tray.setIcon(icon)
         self.setWindowIcon(icon)
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(icon)
         self.tray.setToolTip("Mvoice 变声器")
 
         menu = QMenu(self)

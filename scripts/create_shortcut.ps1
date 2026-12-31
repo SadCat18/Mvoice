@@ -1,7 +1,8 @@
-﻿# Create a silent Desktop shortcut to launch Mvoice without a console window
+﻿# Create a silent Desktop shortcut to launch Mvoice with custom icon and no console window
 $ProjectDir = Split-Path -Parent $PSScriptRoot
 $PythonW = Join-Path $ProjectDir ".venv\Scripts\pythonw.exe"
 $MainPy = Join-Path $ProjectDir "main.py"
+$IconPath = Join-Path $ProjectDir "mvoice\assets\mvoice.ico"
 $Desktop = [Environment]::GetFolderPath("Desktop")
 $ShortcutPath = Join-Path $Desktop "Mvoice 变声器.lnk"
 
@@ -16,6 +17,9 @@ $Shortcut.TargetPath = $PythonW
 $Shortcut.Arguments = "`"$MainPy`""
 $Shortcut.WorkingDirectory = $ProjectDir
 $Shortcut.Description = "Mvoice 本地实时 AI + DSP 变声器"
+if (Test-Path $IconPath) {
+    $Shortcut.IconLocation = "$IconPath,0"
+}
 $Shortcut.Save()
 
 Write-Host "桌面快捷方式已创建：$ShortcutPath"
