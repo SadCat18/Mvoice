@@ -1,4 +1,4 @@
-"""Real-time Pre-DSP: input gain, high-pass filter, zero-artifact soft noise expander, AGC, and ONNX Silero VAD."""
+"""Real-time Pre-DSP: input gain, high-pass filter, clean noise gate, soft expander, and ONNX Silero VAD."""
 
 from __future__ import annotations
 
@@ -28,21 +28,15 @@ def rms_db(samples: np.ndarray) -> float:
 
 
 class StreamingSpectralDenoiser:
-    """Zero-artifact time-domain soft-knee noise expander (replaces glitchy STFT subtraction).
-
-    Attenuates steady background hiss/fan noise between words without introducing
-    FFT phase distortion, musical noise, or chunk-boundary clicks.
-    """
+    """Zero-artifact time-domain soft-knee noise expander (never pumps or distorts voice)."""
 
     def __init__(self, sample_rate: int = 48000) -> None:
         self.sample_rate = sample_rate
-        self._env: float = 0.0
-        self._gain: float = 1.0
+        self._gain: float = 0.0
         self._noise_floor: float = 0.002
 
     def reset(self) -> None:
-        self._env = 0.0
-        self._gain = 1.0
+        self._gain = 0.0
         self._noise_floor = 0.002
 
     def process(self, x: np.ndarray, strength: float = 0.5, is_speech: bool = False) -> np.ndarray:
@@ -53,26 +47,17 @@ class StreamingSpectralDenoiser:
         x = np.asarray(x, dtype=np.float32)
         chunk_rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)) + 1e-12))
 
-        # Slowly track quiet room floor only during non-speech
         if not is_speech:
-            self._noise_floor = 0.90 * self._noise_floor + 0.10 * min(chunk_rms, 0.025)
-        else:
-            self._noise_floor = 0.995 * self._noise_floor + 0.005 * min(chunk_rms * 0.3, 0.015)
+            self._noise_floor = 0.92 * self._noise_floor + 0.08 * min(chunk_rms, 0.02)
 
-        threshold = max(self._noise_floor * (1.8 + 1.5 * strength), 0.0025)
-        min_gain = max(0.08, 1.0 - 0.88 * strength)
-
-        if is_speech or chunk_rms >= threshold:
+        min_gain = max(0.0, 1.0 - strength)
+        if is_speech:
             target_gain = 1.0
         else:
-            # Smooth soft-knee downward expansion
-            ratio = chunk_rms / max(threshold, 1e-6)
-            target_gain = max(min_gain, ratio * ratio)
+            target_gain = min_gain
 
-        # Smooth per-sample linear ramp from previous gain -> target_gain (zero clicks!)
         start_g = self._gain
-        # Faster attack (opening), gentler release (closing)
-        alpha = 0.75 if target_gain > start_g else 0.35
+        alpha = 0.85 if target_gain > start_g else 0.45
         end_g = start_g + alpha * (target_gain - start_g)
         self._gain = end_g
 
@@ -80,41 +65,6 @@ class StreamingSpectralDenoiser:
             return (x * end_g).astype(np.float32)
         ramp = np.linspace(start_g, end_g, x.size, dtype=np.float32)
         return (x * ramp).astype(np.float32)
-
-
-class SmoothSpeechAgc:
-    """Gentle automatic gain control that lifts quiet laptop mics toward -16 dBFS cleanly."""
-
-    def __init__(self, target_rms: float = 0.16, max_gain: float = 6.0) -> None:
-        self.target_rms = target_rms
-        self.max_gain = max_gain
-        self._gain = 1.0
-
-    def reset(self) -> None:
-        self._gain = 1.0
-
-    def process(self, x: np.ndarray, is_speech: bool) -> np.ndarray:
-        if x.size == 0:
-            return x
-        chunk_rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)) + 1e-12))
-        if is_speech and chunk_rms > 0.003:
-            desired = float(np.clip(self.target_rms / chunk_rms, 0.75, self.max_gain))
-            # Prevent clipping peaks
-            peak = float(np.max(np.abs(x)))
-            if peak * desired > 0.92:
-                desired = 0.92 / max(peak, 1e-6)
-            alpha = 0.25 if desired < self._gain else 0.12
-            target = self._gain + alpha * (desired - self._gain)
-        else:
-            # Hold gain gently during pauses so background noise never pumps up
-            target = self._gain * 0.98 + 1.0 * 0.02
-
-        start_g = self._gain
-        self._gain = target
-        if abs(target - start_g) < 1e-5:
-            return np.clip(x * target, -0.98, 0.98).astype(np.float32)
-        ramp = np.linspace(start_g, target, x.size, dtype=np.float32)
-        return np.clip(x * ramp, -0.98, 0.98).astype(np.float32)
 
 
 @dataclass
@@ -126,7 +76,7 @@ class PreDspResult:
 
 
 class PreDspProcessor:
-    """Runs input gain, high-pass filter, pure-ONNX Silero VAD, soft noise expander, and AGC."""
+    """Runs input gain, high-pass filter, calibrated Silero VAD + noise gate, and zero-artifact expander."""
 
     def __init__(self, sample_rate: int = 48000) -> None:
         self.sample_rate = sample_rate
@@ -134,7 +84,6 @@ class PreDspProcessor:
         self._sos: np.ndarray | None = None
         self._zi: np.ndarray | None = None
         self._denoiser = StreamingSpectralDenoiser(sample_rate=sample_rate)
-        self._agc = SmoothSpeechAgc(target_rms=0.16, max_gain=5.5)
 
         self._vad_sess = None
         self._vad_state = np.zeros((2, 1, 128), dtype=np.float32)
@@ -143,7 +92,7 @@ class PreDspProcessor:
         self._vad_loaded = False
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._hangover_samples_left = 0
-        self._hangover_ms = 360
+        self._hangover_ms = 220
         self._last_speech_state = False
 
     def warm_up(self) -> None:
@@ -153,7 +102,6 @@ class PreDspProcessor:
     def reset(self) -> None:
         self._zi = None
         self._denoiser.reset()
-        self._agc.reset()
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._vad_state.fill(0.0)
         self._vad_ctx.fill(0.0)
@@ -213,8 +161,8 @@ class PreDspProcessor:
         else:
             audio_16k = audio_48k.astype(np.float32, copy=False)
 
-        vad_probe = np.clip(audio_16k * 4.0, -1.0, 1.0)
-        self._vad_16k_buf = np.concatenate([self._vad_16k_buf, vad_probe])
+        # Feed un-inflated signal to Silero VAD so steady fan noise never false-triggers
+        self._vad_16k_buf = np.concatenate([self._vad_16k_buf, audio_16k])
         max_prob = 0.0
         ran = False
         try:
@@ -266,11 +214,11 @@ class PreDspProcessor:
             x = x.astype(np.float32, copy=False)
 
         level_db = rms_db(x)
+        above_gate = level_db >= dsp_cfg.noise_gate_db
 
-        # 3. VAD + noise gate with hangover
+        # 3. Calibrated Noise Gate + Silero VAD with smooth hangover
         if dsp_cfg.vad_enabled:
             prob = self._eval_vad_prob(x)
-            above_gate = level_db >= dsp_cfg.noise_gate_db
             detected = above_gate and (prob >= dsp_cfg.vad_threshold)
             if detected:
                 self._hangover_samples_left = int(self.sample_rate * self._hangover_ms / 1000)
@@ -281,21 +229,18 @@ class PreDspProcessor:
             else:
                 vad_active = False
         else:
-            prob = 1.0 if level_db >= dsp_cfg.noise_gate_db else 0.0
-            vad_active = level_db >= dsp_cfg.noise_gate_db
+            prob = 1.0 if above_gate else 0.0
+            vad_active = above_gate
 
         self._last_speech_state = vad_active
 
-        # 4. Zero-artifact soft noise expander (preserves 100% voice clarity)
+        # 4. Zero-artifact soft noise gate/expander (attenuates non-speech cleanly)
         if dsp_cfg.denoise_enabled and dsp_cfg.denoise_strength > 0.01:
             x = self._denoiser.process(x, strength=dsp_cfg.denoise_strength, is_speech=vad_active)
-
-        # 5. Gentle speech AGC so quiet laptop mics reach a crisp, strong level for RVC & chat
-        x = self._agc.process(x, is_speech=vad_active)
 
         return PreDspResult(
             audio=x,
             vad_active=vad_active,
             vad_prob=prob,
-            input_db=rms_db(x),
+            input_db=level_db,
         )

@@ -421,20 +421,21 @@ class RealtimeAudioEngine:
             t0 = time.perf_counter()
             pre = self._pre_dsp.process(chunk, cfg.dsp, cfg.audio.input_gain_db)
 
-            # Always keep sliding history updated so speech onset has immediate context
-            n = pre.audio.size
+            # Push clean speech or silence into AI sliding history (never feed raw fan noise into RVC!)
+            ctx_chunk = pre.audio if pre.vad_active else np.zeros_like(pre.audio)
+            n = ctx_chunk.size
             if n < self._ai_context_buf.size:
                 self._ai_context_buf[:-n] = self._ai_context_buf[n:]
-                self._ai_context_buf[-n:] = pre.audio
+                self._ai_context_buf[-n:] = ctx_chunk
             else:
-                self._ai_context_buf[:] = pre.audio[-self._ai_context_buf.size :]
+                self._ai_context_buf[:] = ctx_chunk[-self._ai_context_buf.size :]
 
             infer_ms = 0.0
             if mode == "bypass":
-                processed = pre.audio
+                processed = pre.audio if pre.vad_active else np.zeros_like(pre.audio)
             elif ai_ready:
-                if cfg.dsp.vad_enabled and not pre.vad_active:
-                    # Gaming optimization: skip GPU inference completely during silence!
+                if not pre.vad_active:
+                    # Gaming & anti-hallucination optimization: skip GPU inference during silence!
                     processed = self._sola.fade_to_silence(block_samples)
                 else:
                     t_inf = time.perf_counter()
@@ -462,8 +463,11 @@ class RealtimeAudioEngine:
                     infer_ms = (time.perf_counter() - t_inf) * 1000.0
                 processed = self._effects.process_post(processed, cfg.dsp, cfg.audio.output_gain_db)
             else:
-                # Pure DSP mode (0 VRAM, ~30-45ms latency): only apply soft gate, never hard-drop speech
-                processed = self._effects.process_pure_dsp(pre.audio, cfg.dsp)
+                # Pure DSP mode (0 VRAM, ~40ms latency): gate pure room noise cleanly
+                if not pre.vad_active:
+                    processed = np.zeros_like(pre.audio)
+                else:
+                    processed = self._effects.process_pure_dsp(pre.audio, cfg.dsp)
                 processed = self._effects.process_post(processed, cfg.dsp, cfg.audio.output_gain_db)
 
             proc_ms = (time.perf_counter() - t0) * 1000.0

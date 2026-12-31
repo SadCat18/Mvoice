@@ -277,11 +277,11 @@ class VoicePage(ScrollArea):
         sw_row.addWidget(self.vad_sw)
         r_lay.addLayout(sw_row)
 
-        self.denoise_slider = _LabeledSlider(
-            "降噪强度", 0.0, 1.0, 0.05, config.dsp.denoise_strength
+        self.gate_slider = _LabeledSlider(
+            "噪声门限 (过滤风扇/底噪，越大越严格)", -60.0, -20.0, 1.0, config.dsp.noise_gate_db, " dB"
         )
-        self.denoise_slider.valueChangedFloat.connect(self._set_denoise_strength)
-        r_lay.addWidget(self.denoise_slider)
+        self.gate_slider.valueChangedFloat.connect(self._set_noise_gate)
+        r_lay.addWidget(self.gate_slider)
 
         self.vad_slider = _LabeledSlider(
             "VAD 触发灵敏度 (越小越灵敏)", 0.1, 0.9, 0.05, config.dsp.vad_threshold
@@ -464,8 +464,8 @@ class VoicePage(ScrollArea):
         self.config.dsp.vad_enabled = v
         self.configChanged.emit()
 
-    def _set_denoise_strength(self, v: float) -> None:
-        self.config.dsp.denoise_strength = v
+    def _set_noise_gate(self, v: float) -> None:
+        self.config.dsp.noise_gate_db = v
         self.configChanged.emit()
 
     def _set_vad_threshold(self, v: float) -> None:
