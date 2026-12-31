@@ -113,7 +113,9 @@ class MvoiceMainWindow(FluentWindow):
 
         # Navigation pages
         self.voice_page = VoicePage(config, self)
-        self.soundboard_page = SoundboardPage(config, self.soundboard, self)
+        self.soundboard_page = SoundboardPage(
+            config, self.soundboard, is_stream_running=lambda: self.audio_engine.is_running, parent=self
+        )
         self.offline_page = OfflinePage(config, lambda: self.ai_engine, self)
         self.settings_page = SettingsPage(config, self)
 

@@ -27,6 +27,7 @@ from qfluentwidgets import (
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
+    ToolButton,
 )
 
 from mvoice.audio.stream_engine import AudioTelemetry
@@ -402,8 +403,8 @@ class VoicePage(ScrollArea):
         btns.addWidget(use_btn, 1)
 
         if not preset.id.startswith("dsp-"):
-            del_btn = PushButton(FluentIcon.DELETE, "")
-            del_btn.setFixedWidth(34)
+            del_btn = ToolButton(FluentIcon.DELETE)
+            del_btn.setFixedSize(34, 34)
             del_btn.clicked.connect(
                 lambda _=False, pid=preset.id: self.deletePresetRequested.emit(pid)
             )

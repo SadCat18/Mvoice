@@ -26,6 +26,7 @@ from qfluentwidgets import (
     Slider,
     StrongBodyLabel,
     TitleLabel,
+    ToolButton,
 )
 
 from mvoice.audio.soundboard import SoundboardEngine
@@ -42,11 +43,13 @@ class SoundboardPage(ScrollArea):
         self,
         config: AppConfig,
         soundboard: SoundboardEngine,
+        is_stream_running=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.soundboard = soundboard
+        self._is_stream_running = is_stream_running or (lambda: False)
         self.setObjectName("soundboardPage")
         self.setWidgetResizable(True)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -138,9 +141,18 @@ class SoundboardPage(ScrollArea):
             InfoBar.success("已添加音效", f"成功导入 {added} 个音效并预加载到内存。", parent=self, duration=2500)
 
     def play_clip(self, clip: SoundboardClip) -> None:
-        ok = self.soundboard.play(clip.id, clip.file_path, volume=clip.volume)
+        if self._is_stream_running():
+            ok = self.soundboard.play(clip.id, clip.file_path, volume=clip.volume)
+        else:
+            ok = self.soundboard.play_local_preview(
+                clip.id,
+                clip.file_path,
+                volume=clip.volume,
+                device_id=self.config.audio.monitor_device_id,
+                device_name=self.config.audio.monitor_device_name,
+            )
         if not ok:
-            InfoBar.warning("播放失败", f"无法读取音频: {clip.name}", parent=self, duration=3000)
+            InfoBar.warning("播放失败", f"无法播放音频: {clip.name}", parent=self, duration=3000)
 
     def rebuild_grid(self) -> None:
         while self.grid.count():
@@ -176,8 +188,8 @@ class SoundboardPage(ScrollArea):
         hk_edit.editingFinished.connect(
             lambda e=hk_edit, c=clip: self._update_hotkey(c, e.text().strip())
         )
-        del_btn = PushButton(FluentIcon.DELETE, "")
-        del_btn.setFixedWidth(36)
+        del_btn = ToolButton(FluentIcon.DELETE)
+        del_btn.setFixedSize(34, 34)
         del_btn.clicked.connect(lambda _=False, cid=clip.id: self._delete_clip(cid))
         hk_row.addWidget(hk_edit, 1)
         hk_row.addWidget(del_btn)

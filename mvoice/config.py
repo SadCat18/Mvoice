@@ -263,6 +263,9 @@ class AppConfig:
             "ai-phrolova": ("清冷御姐 · 弗洛洛", 8.0, 0.40, "Ctrl+Alt+6"),
             "ai-dafeiyu": ("元气萌妹 · 大肥鱼", 11.0, 0.35, "Ctrl+Alt+7"),
             "ai-nanpiao": ("磁性男声 · 男漂", 0.0, 0.35, "Ctrl+Alt+8"),
+            "ai-shinchan": ("搞怪 · 蜡笔小新", 6.0, 0.40, "Ctrl+Alt+9"),
+            "ai-nahida": ("软萌二次元 · 纳西妲", 12.0, 0.40, "Ctrl+Alt+0"),
+            "ai-frieren": ("动漫 · 芙莉莲", 9.0, 0.30, ""),
         }
         discovered: list[VoicePreset] = []
         for pth in sorted(RVC_DIR.rglob("*.pth")):
