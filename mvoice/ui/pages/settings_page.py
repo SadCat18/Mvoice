@@ -1,0 +1,365 @@
+"""Settings page: VB-Cable detection, WASAPI audio routing, base asset download, and hotkeys."""
+
+from __future__ import annotations
+
+import webbrowser
+
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    ComboBox,
+    FluentIcon,
+    InfoBar,
+    LineEdit,
+    PrimaryPushButton,
+    ProgressBar,
+    PushButton,
+    ScrollArea,
+    StrongBodyLabel,
+    SwitchButton,
+    TitleLabel,
+)
+
+from mvoice.audio.devices import (
+    AudioDeviceInfo,
+    VB_CABLE_DOWNLOAD_URL,
+    detect_vb_cable,
+    list_audio_devices,
+    resolve_device_id,
+)
+from mvoice.config import AppConfig
+from scripts.download_assets import download_contentvec, is_contentvec_ready
+
+
+class _AssetDownloadWorker(QThread):
+    progress = Signal(str, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, mirror: str) -> None:
+        super().__init__()
+        self._mirror = mirror
+
+    def run(self) -> None:
+        try:
+            out = download_contentvec(
+                mirror=self._mirror,
+                progress_cb=lambda lbl, p: self.progress.emit(lbl, int(p * 100)),
+            )
+            self.finished_ok.emit(str(out))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SettingsPage(ScrollArea):
+    """Audio routing, virtual cable setup, AI base weights, and global hotkeys."""
+
+    audioDevicesChanged = Signal()
+    hotkeysChanged = Signal()
+    configChanged = Signal()
+
+    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.config = config
+        self._inputs: list[AudioDeviceInfo] = []
+        self._outputs: list[AudioDeviceInfo] = []
+        self._dl_worker: _AssetDownloadWorker | None = None
+
+        self.setObjectName("settingsPage")
+        self.setWidgetResizable(True)
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        container = QWidget()
+        container.setStyleSheet("background: transparent;")
+        self.setWidget(container)
+
+        root = QVBoxLayout(container)
+        root.setContentsMargins(24, 20, 24, 24)
+        root.setSpacing(16)
+
+        root.addWidget(TitleLabel("音频路由与系统设置"))
+        root.addWidget(
+            CaptionLabel("配置 WASAPI 麦克风/虚拟声卡路由、下载 AI 基础模型权重与游戏全局快捷键")
+        )
+
+        # 1. VB-Cable Virtual Mic Status Card
+        vb_card = CardWidget()
+        vb_lay = QVBoxLayout(vb_card)
+        vb_lay.setContentsMargins(18, 14, 18, 14)
+        vb_lay.setSpacing(8)
+        vb_hdr = QHBoxLayout()
+        vb_hdr.addWidget(StrongBodyLabel("虚拟麦克风驱动检测 (VB-Cable)"))
+        vb_hdr.addStretch(1)
+        self.vb_badge = QLabel("")
+        vb_hdr.addWidget(self.vb_badge)
+        vb_lay.addLayout(vb_hdr)
+
+        self.vb_desc = CaptionLabel("")
+        self.vb_desc.setWordWrap(True)
+        vb_lay.addWidget(self.vb_desc)
+
+        vb_btns = QHBoxLayout()
+        self.vb_dl_btn = PrimaryPushButton(FluentIcon.LINK, "打开 VB-Cable 免费官方下载页")
+        self.vb_dl_btn.clicked.connect(lambda: webbrowser.open(VB_CABLE_DOWNLOAD_URL))
+        self.refresh_dev_btn = PushButton(FluentIcon.SYNC, "刷新音频设备")
+        self.refresh_dev_btn.clicked.connect(self.refresh_devices)
+        vb_btns.addWidget(self.vb_dl_btn)
+        vb_btns.addWidget(self.refresh_dev_btn)
+        vb_btns.addStretch(1)
+        vb_lay.addLayout(vb_btns)
+        root.addWidget(vb_card)
+
+        # 2. WASAPI Audio Routing Card
+        route_card = CardWidget()
+        r_lay = QGridLayout(route_card)
+        r_lay.setContentsMargins(18, 16, 18, 16)
+        r_lay.setSpacing(12)
+
+        r_lay.addWidget(StrongBodyLabel("WASAPI 音频设备与延迟配置"), 0, 0, 1, 2)
+
+        r_lay.addWidget(BodyLabel("物理麦克风 (输入)"), 1, 0)
+        self.in_combo = ComboBox()
+        r_lay.addWidget(self.in_combo, 1, 1)
+
+        r_lay.addWidget(BodyLabel("虚拟麦输出 (选 CABLE Input)"), 2, 0)
+        self.out_combo = ComboBox()
+        r_lay.addWidget(self.out_combo, 2, 1)
+
+        r_lay.addWidget(BodyLabel("耳机监听输出 (选你的耳机)"), 3, 0)
+        self.mon_combo = ComboBox()
+        r_lay.addWidget(self.mon_combo, 3, 1)
+
+        r_lay.addWidget(BodyLabel("AI 分块长度 (越小延迟越低，越大越稳)"), 4, 0)
+        self.block_combo = ComboBox()
+        for ms in (128, 160, 192, 256):
+            self.block_combo.addItem(f"{ms} ms", userData=ms)
+        self._select_combo_data(self.block_combo, config.audio.block_ms)
+        r_lay.addWidget(self.block_combo, 4, 1)
+
+        self.unload_dsp_sw = SwitchButton("切「纯 DSP 模式」时自动卸载 AI 释放显存 (推荐 3A 游戏开启)")
+        self.unload_dsp_sw.setChecked(config.ai.unload_vram_on_dsp)
+        r_lay.addWidget(self.unload_dsp_sw, 5, 0, 1, 2)
+
+        apply_audio_btn = PrimaryPushButton(FluentIcon.ACCEPT, "应用音频路由设置")
+        apply_audio_btn.clicked.connect(self._apply_audio_settings)
+        r_lay.addWidget(apply_audio_btn, 6, 0)
+        root.addWidget(route_card)
+
+        # 3. AI Base Assets Card
+        asset_card = CardWidget()
+        as_lay = QVBoxLayout(asset_card)
+        as_lay.setContentsMargins(18, 16, 18, 16)
+        as_lay.setSpacing(10)
+        as_hdr = QHBoxLayout()
+        as_hdr.addWidget(StrongBodyLabel("AI 基础模型权重 (ContentVec + FCPE)"))
+        as_hdr.addStretch(1)
+        self.asset_status_lbl = CaptionLabel("")
+        as_hdr.addWidget(self.asset_status_lbl)
+        as_lay.addLayout(as_hdr)
+
+        mirror_row = QHBoxLayout()
+        mirror_row.addWidget(BodyLabel("下载镜像源"))
+        self.mirror_edit = LineEdit()
+        self.mirror_edit.setText(config.hf_mirror)
+        self.dl_asset_btn = PrimaryPushButton(FluentIcon.DOWNLOAD, "一键下载 ContentVec (~360MB)")
+        self.dl_asset_btn.clicked.connect(self._start_download_assets)
+        mirror_row.addWidget(self.mirror_edit, 1)
+        mirror_row.addWidget(self.dl_asset_btn)
+        as_lay.addLayout(mirror_row)
+
+        self.dl_progress = ProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_progress.setVisible(False)
+        self.dl_lbl = CaptionLabel("")
+        as_lay.addWidget(self.dl_progress)
+        as_lay.addWidget(self.dl_lbl)
+        root.addWidget(asset_card)
+
+        # 4. Global Hotkeys Card (Win32 RegisterHotKey)
+        hk_card = CardWidget()
+        hk_lay = QGridLayout(hk_card)
+        hk_lay.setContentsMargins(18, 16, 18, 16)
+        hk_lay.setSpacing(10)
+
+        hk_hdr = QHBoxLayout()
+        hk_hdr.addWidget(StrongBodyLabel("游戏全局快捷键 (Win32 原生 RegisterHotKey，反作弊安全)"))
+        hk_hdr.addStretch(1)
+        self.hk_enable_sw = SwitchButton("启用全局热键")
+        self.hk_enable_sw.setChecked(config.hotkeys.enabled)
+        hk_hdr.addWidget(self.hk_enable_sw)
+        hk_lay.addLayout(hk_hdr, 0, 0, 1, 2)
+
+        hk_lay.addWidget(BodyLabel("开关变声 / 原声直通"), 1, 0)
+        self.hk_voice = LineEdit()
+        self.hk_voice.setText(config.hotkeys.toggle_voice)
+        hk_lay.addWidget(self.hk_voice, 1, 1)
+
+        hk_lay.addWidget(BodyLabel("一键切纯 DSP 零显存 (3A 省卡热键)"), 2, 0)
+        self.hk_dsp = LineEdit()
+        self.hk_dsp.setText(config.hotkeys.toggle_dsp_mode)
+        hk_lay.addWidget(self.hk_dsp, 2, 1)
+
+        hk_lay.addWidget(BodyLabel("开关耳机监听"), 3, 0)
+        self.hk_mon = LineEdit()
+        self.hk_mon.setText(config.hotkeys.toggle_monitor)
+        hk_lay.addWidget(self.hk_mon, 3, 1)
+
+        hk_lay.addWidget(BodyLabel("立即停止所有音效板声音"), 4, 0)
+        self.hk_sb = LineEdit()
+        self.hk_sb.setText(config.hotkeys.stop_soundboard)
+        hk_lay.addWidget(self.hk_sb, 4, 1)
+
+        apply_hk_btn = PrimaryPushButton(FluentIcon.SAVE, "保存并重新注册热键")
+        apply_hk_btn.clicked.connect(self._apply_hotkeys)
+        hk_lay.addWidget(apply_hk_btn, 5, 0)
+        root.addWidget(hk_card)
+        root.addStretch(1)
+
+        self.refresh_devices()
+        self.refresh_asset_status()
+
+    def _select_combo_data(self, combo: ComboBox, target) -> None:
+        for i in range(combo.count()):
+            if combo.itemData(i) == target:
+                combo.setCurrentIndex(i)
+                return
+
+    def refresh_devices(self) -> None:
+        self._inputs, self._outputs = list_audio_devices(prefer_wasapi=True)
+        vb = detect_vb_cable()
+
+        if vb.installed and vb.cable_input_device is not None:
+            self.vb_badge.setText("✅ 已检测到虚拟声卡")
+            self.vb_badge.setStyleSheet("color: #22C55E; font-weight: 600;")
+            self.vb_desc.setText(
+                f"检测到输出设备「{vb.cable_input_device.name}」。"
+                "请在下方「虚拟麦输出」选择它，并在游戏 / Discord / QQ / 微信里把麦克风设为「CABLE Output」。"
+            )
+            self.vb_dl_btn.setVisible(False)
+        else:
+            self.vb_badge.setText("⚠️ 未检测到 VB-Cable")
+            self.vb_badge.setStyleSheet("color: #F59E0B; font-weight: 600;")
+            self.vb_desc.setText(
+                "要让游戏/语音软件收到变声后的声音，建议安装免费的已签名虚拟声卡 VB-Cable（100% 过游戏反作弊）：\n"
+                "1. 点击下方下载解压，右键以管理员身份运行 VBCABLE_Setup_x64.exe 安装；\n"
+                "2. 点击「刷新音频设备」；3. 在游戏/语聊中将麦克风设为「CABLE Output」。\n"
+                "（未安装前你也可以先把「虚拟麦输出」选成耳机，直接本地试听效果！）"
+            )
+            self.vb_dl_btn.setVisible(True)
+
+        self.in_combo.clear()
+        for d in self._inputs:
+            self.in_combo.addItem(d.label, userData=d.id)
+
+        self.out_combo.clear()
+        self.mon_combo.clear()
+        for d in self._outputs:
+            self.out_combo.addItem(d.label, userData=d.id)
+            self.mon_combo.addItem(d.label, userData=d.id)
+
+        in_id = resolve_device_id(
+            self._inputs,
+            self.config.audio.input_device_id,
+            self.config.audio.input_device_name,
+            prefer_virtual=False,
+        )
+        out_id = resolve_device_id(
+            self._outputs,
+            self.config.audio.output_device_id,
+            self.config.audio.output_device_name,
+            prefer_virtual=True,
+        )
+        mon_id = resolve_device_id(
+            self._outputs,
+            self.config.audio.monitor_device_id,
+            self.config.audio.monitor_device_name,
+            prefer_virtual=False,
+        )
+
+        self._select_combo_data(self.in_combo, in_id)
+        self._select_combo_data(self.out_combo, out_id)
+        self._select_combo_data(self.mon_combo, mon_id)
+
+        # Persist resolved defaults if none were set yet
+        if self.config.audio.input_device_id is None and in_id is not None:
+            self.config.audio.input_device_id = in_id
+            self.config.audio.input_device_name = next((d.name for d in self._inputs if d.id == in_id), "")
+        if self.config.audio.output_device_id is None and out_id is not None:
+            self.config.audio.output_device_id = out_id
+            self.config.audio.output_device_name = next((d.name for d in self._outputs if d.id == out_id), "")
+        if self.config.audio.monitor_device_id is None and mon_id is not None:
+            self.config.audio.monitor_device_id = mon_id
+            self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
+
+    def _apply_audio_settings(self) -> None:
+        in_id = self.in_combo.currentData()
+        out_id = self.out_combo.currentData()
+        mon_id = self.mon_combo.currentData()
+
+        self.config.audio.input_device_id = in_id
+        self.config.audio.input_device_name = next((d.name for d in self._inputs if d.id == in_id), "")
+        self.config.audio.output_device_id = out_id
+        self.config.audio.output_device_name = next((d.name for d in self._outputs if d.id == out_id), "")
+        self.config.audio.monitor_device_id = mon_id
+        self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
+        self.config.audio.block_ms = int(self.block_combo.currentData() or 160)
+        self.config.ai.unload_vram_on_dsp = self.unload_dsp_sw.isChecked()
+
+        self.configChanged.emit()
+        self.audioDevicesChanged.emit()
+        InfoBar.success("音频设置已生效", "新设备和延迟参数已保存。", parent=self, duration=2500)
+
+    def refresh_asset_status(self) -> None:
+        ready = is_contentvec_ready()
+        if ready:
+            self.asset_status_lbl.setText("✅ ContentVec 已就绪 | FCPE 内置就绪")
+            self.dl_asset_btn.setText("重新校验 ContentVec 权重")
+        else:
+            self.asset_status_lbl.setText("❌ 尚未下载 ContentVec（导入 RVC 模型前需下载一次）")
+            self.dl_asset_btn.setText("一键下载 ContentVec (~360MB)")
+
+    def _start_download_assets(self) -> None:
+        mirror = self.mirror_edit.text().strip() or "https://hf-mirror.com"
+        self.config.hf_mirror = mirror
+        self.configChanged.emit()
+
+        self.dl_asset_btn.setEnabled(False)
+        self.dl_progress.setVisible(True)
+        self.dl_progress.setValue(0)
+        self.dl_lbl.setText(f"正在连接 {mirror} ...")
+
+        self._dl_worker = _AssetDownloadWorker(mirror)
+        self._dl_worker.progress.connect(self._on_dl_prog)
+        self._dl_worker.finished_ok.connect(self._on_dl_ok)
+        self._dl_worker.failed.connect(self._on_dl_fail)
+        self._dl_worker.start()
+
+    def _on_dl_prog(self, label: str, pct: int) -> None:
+        self.dl_progress.setValue(pct)
+        self.dl_lbl.setText(f"正在下载 {label} ({pct}%)")
+
+    def _on_dl_ok(self, out_dir: str) -> None:
+        self.dl_asset_btn.setEnabled(True)
+        self.dl_progress.setValue(100)
+        self.dl_lbl.setText(f"下载完成：{out_dir}")
+        self.refresh_asset_status()
+        InfoBar.success("基础模型就绪", "ContentVec 已下载完成，现在可以直接导入 RVC .pth 模型！", parent=self, duration=4000)
+
+    def _on_dl_fail(self, err: str) -> None:
+        self.dl_asset_btn.setEnabled(True)
+        self.dl_lbl.setText(f"下载失败：{err}")
+        InfoBar.error("下载失败", err, parent=self, duration=5000)
+
+    def _apply_hotkeys(self) -> None:
+        self.config.hotkeys.enabled = self.hk_enable_sw.isChecked()
+        self.config.hotkeys.toggle_voice = self.hk_voice.text().strip()
+        self.config.hotkeys.toggle_dsp_mode = self.hk_dsp.text().strip()
+        self.config.hotkeys.toggle_monitor = self.hk_mon.text().strip()
+        self.config.hotkeys.stop_soundboard = self.hk_sb.text().strip()
+        self.configChanged.emit()
+        self.hotkeysChanged.emit()
+        InfoBar.success("快捷键已更新", "全局快捷键已重新注册。", parent=self, duration=2500)

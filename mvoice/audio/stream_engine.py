@@ -1,0 +1,437 @@
+"""Real-time audio streaming engine with decoupled worker thread, SOLA, VAD, and dual outputs."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+import sounddevice as sd
+
+from mvoice.audio.sola import SolaStitcher
+from mvoice.audio.soundboard import SoundboardEngine
+from mvoice.config import AppConfig
+from mvoice.dsp.effects import DspEffectChain
+from mvoice.dsp.vad_denoise import PreDspProcessor, db_to_linear, rms_db
+from mvoice.engines.base import BaseVoiceEngine, ConversionParams
+
+logger = logging.getLogger(__name__)
+
+
+class AudioRingBuffer:
+    """Thread-safe circular float32 ring buffer for real-time audio streams."""
+
+    def __init__(self, capacity: int) -> None:
+        self._buf = np.zeros(capacity, dtype=np.float32)
+        self._cap = capacity
+        self._read = 0
+        self._write = 0
+        self._size = 0
+        self._lock = threading.Lock()
+        self.overruns = 0
+        self.underruns = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._read = 0
+            self._write = 0
+            self._size = 0
+
+    @property
+    def available(self) -> int:
+        with self._lock:
+            return self._size
+
+    def push(self, data: np.ndarray) -> None:
+        x = np.asarray(data, dtype=np.float32).reshape(-1)
+        n = x.size
+        if n == 0:
+            return
+        with self._lock:
+            if n >= self._cap:
+                self._buf[:] = x[-self._cap :]
+                self._read = 0
+                self._write = 0
+                self._size = self._cap
+                self.overruns += 1
+                return
+            free = self._cap - self._size
+            if n > free:
+                drop = n - free
+                self._read = (self._read + drop) % self._cap
+                self._size -= drop
+                self.overruns += 1
+
+            first = min(n, self._cap - self._write)
+            self._buf[self._write : self._write + first] = x[:first]
+            rem = n - first
+            if rem > 0:
+                self._buf[:rem] = x[first:]
+            self._write = (self._write + n) % self._cap
+            self._size += n
+
+    def pop(self, n: int, pad_zeros: bool = False) -> np.ndarray | None:
+        with self._lock:
+            if self._size < n:
+                if not pad_zeros:
+                    return None
+                self.underruns += 1
+                avail = self._size
+                out = np.zeros(n, dtype=np.float32)
+                if avail > 0:
+                    first = min(avail, self._cap - self._read)
+                    out[:first] = self._buf[self._read : self._read + first]
+                    rem = avail - first
+                    if rem > 0:
+                        out[first:avail] = self._buf[:rem]
+                    self._read = (self._read + avail) % self._cap
+                    self._size = 0
+                return out
+
+            out = np.empty(n, dtype=np.float32)
+            first = min(n, self._cap - self._read)
+            out[:first] = self._buf[self._read : self._read + first]
+            rem = n - first
+            if rem > 0:
+                out[first:] = self._buf[:rem]
+            self._read = (self._read + n) % self._cap
+            self._size -= n
+            return out
+
+
+@dataclass
+class AudioTelemetry:
+    running: bool = False
+    mode: str = "dsp"
+    input_db: float = -96.0
+    output_db: float = -96.0
+    vad_active: bool = False
+    vad_prob: float = 0.0
+    infer_ms: float = 0.0
+    total_latency_ms: float = 0.0
+    vram_used_mb: float = 0.0
+    vram_total_mb: float = 0.0
+    xruns: int = 0
+    model_loaded: bool = False
+    model_name: str = ""
+    status_text: str = "未启动"
+
+
+class RealtimeAudioEngine:
+    """Manages mic capture, worker processing (AI/DSP), Soundboard mixing, and dual outputs."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        soundboard: SoundboardEngine,
+        ai_engine: BaseVoiceEngine | None = None,
+    ) -> None:
+        self.config = config
+        self.soundboard = soundboard
+        self.ai_engine = ai_engine
+
+        self._sr = config.audio.sample_rate
+        self._hw_block = int(self._sr * 0.020)  # 20ms hardware callback block (960 @ 48k)
+        self._in_ring = AudioRingBuffer(self._sr * 2)
+        self._out_ring = AudioRingBuffer(self._sr * 2)
+        self._mon_ring = AudioRingBuffer(self._sr * 2)
+
+        self._pre_dsp = PreDspProcessor(sample_rate=self._sr)
+        self._effects = DspEffectChain(sample_rate=self._sr)
+        self._sola = SolaStitcher(
+            crossfade_samples=int(self._sr * config.audio.crossfade_ms / 1000),
+            search_samples=int(self._sr * 0.015),
+        )
+        self._ai_context_buf = np.zeros(self._sr * 2, dtype=np.float32)
+
+        self._in_stream: sd.InputStream | None = None
+        self._out_stream: sd.OutputStream | None = None
+        self._mon_stream: sd.OutputStream | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._telemetry = AudioTelemetry(mode=config.ai.mode)
+        self._voice_enabled = True
+        self._on_error: Callable[[str], None] | None = None
+        self._last_vram_poll = 0.0
+
+    def set_error_callback(self, callback: Callable[[str], None]) -> None:
+        self._on_error = callback
+
+    def set_ai_engine(self, engine: BaseVoiceEngine | None) -> None:
+        with self._state_lock:
+            self.ai_engine = engine
+
+    @property
+    def is_running(self) -> bool:
+        return self._worker_thread is not None and self._worker_thread.is_alive()
+
+    @property
+    def voice_enabled(self) -> bool:
+        return self._voice_enabled
+
+    def set_voice_enabled(self, enabled: bool) -> None:
+        self._voice_enabled = bool(enabled)
+
+    def get_telemetry(self) -> AudioTelemetry:
+        with self._telemetry_lock:
+            t = AudioTelemetry(**self._telemetry.__dict__)
+        if self.ai_engine is not None:
+            t.model_loaded = self.ai_engine.is_loaded
+            t.model_name = self.ai_engine.model_name
+        return t
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._sr = self.config.audio.sample_rate
+        self._hw_block = int(self._sr * 0.020)
+        self.soundboard.set_sample_rate(self._sr)
+
+        self._in_ring.clear()
+        self._out_ring.clear()
+        self._mon_ring.clear()
+        self._pre_dsp.reset()
+        self._effects.reset()
+        self._sola = SolaStitcher(
+            crossfade_samples=int(self._sr * self.config.audio.crossfade_ms / 1000),
+            search_samples=int(self._sr * 0.015),
+        )
+        self._ai_context_buf = np.zeros(self._sr * 2, dtype=np.float32)
+
+        in_dev = self.config.audio.input_device_id
+        out_dev = self.config.audio.output_device_id
+        mon_dev = self.config.audio.monitor_device_id
+
+        try:
+            self._in_stream = sd.InputStream(
+                device=in_dev,
+                samplerate=self._sr,
+                channels=1,
+                dtype="float32",
+                blocksize=self._hw_block,
+                latency="low",
+                callback=self._input_callback,
+            )
+            self._out_stream = sd.OutputStream(
+                device=out_dev,
+                samplerate=self._sr,
+                channels=1,
+                dtype="float32",
+                blocksize=self._hw_block,
+                latency="low",
+                callback=self._output_callback,
+            )
+            if (
+                self.config.audio.monitor_enabled
+                and mon_dev is not None
+                and mon_dev != out_dev
+            ):
+                self._mon_stream = sd.OutputStream(
+                    device=mon_dev,
+                    samplerate=self._sr,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=self._hw_block,
+                    latency="low",
+                    callback=self._monitor_callback,
+                )
+            else:
+                self._mon_stream = None
+
+            self._stop_event.clear()
+            self._worker_thread = threading.Thread(
+                target=self._worker_loop, name="mvoice-audio-worker", daemon=True
+            )
+            self._worker_thread.start()
+
+            self._in_stream.start()
+            self._out_stream.start()
+            if self._mon_stream is not None:
+                self._mon_stream.start()
+
+            with self._telemetry_lock:
+                self._telemetry.running = True
+                self._telemetry.status_text = "运行中"
+        except Exception as exc:
+            self.stop()
+            msg = f"音频流启动失败: {exc}"
+            logger.exception(msg)
+            if self._on_error:
+                self._on_error(msg)
+            raise
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        for stream in (self._in_stream, self._out_stream, self._mon_stream):
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+        self._in_stream = None
+        self._out_stream = None
+        self._mon_stream = None
+
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+        self._worker_thread = None
+
+        with self._telemetry_lock:
+            self._telemetry.running = False
+            self._telemetry.input_db = -96.0
+            self._telemetry.output_db = -96.0
+            self._telemetry.vad_active = False
+            self._telemetry.infer_ms = 0.0
+            self._telemetry.status_text = "已停止"
+
+    def restart(self) -> None:
+        was_running = self.is_running
+        self.stop()
+        if was_running:
+            self.start()
+
+    def _input_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
+        if status:
+            self._in_ring.overruns += 1
+        self._in_ring.push(indata[:, 0])
+
+    def _output_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
+        voice = self._out_ring.pop(frames, pad_zeros=True)
+        assert voice is not None
+        sb = self.soundboard.render(frames)
+        mixed = np.tanh(voice + sb) if np.any(sb) else voice
+        outdata[:, 0] = mixed
+
+    def _monitor_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
+        if not self.config.audio.monitor_enabled:
+            outdata.fill(0.0)
+            self._mon_ring.clear()
+            return
+        voice = self._mon_ring.pop(frames, pad_zeros=True)
+        assert voice is not None
+        mon_gain = db_to_linear(self.config.audio.monitor_gain_db)
+        outdata[:, 0] = np.clip(voice * mon_gain, -1.0, 1.0)
+
+    def _poll_vram(self) -> tuple[float, float]:
+        now = time.perf_counter()
+        if now - self._last_vram_poll < 1.0:
+            with self._telemetry_lock:
+                return self._telemetry.vram_used_mb, self._telemetry.vram_total_mb
+        self._last_vram_poll = now
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                free_b, total_b = torch.cuda.mem_get_info()
+                used_mb = (total_b - free_b) / (1024 * 1024)
+                total_mb = total_b / (1024 * 1024)
+                return used_mb, total_mb
+        except Exception:
+            pass
+        return 0.0, 0.0
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            cfg = self.config
+            mode = cfg.ai.mode if self._voice_enabled else "bypass"
+            ai_ready = (
+                mode == "ai"
+                and self.ai_engine is not None
+                and self.ai_engine.is_loaded
+            )
+
+            # Use ultra-low latency 32ms blocks for DSP/Bypass; configured block_ms for AI
+            if ai_ready:
+                block_ms = max(96, min(320, int(cfg.audio.block_ms)))
+            else:
+                block_ms = 32
+            block_samples = int(self._sr * block_ms / 1000)
+
+            chunk = self._in_ring.pop(block_samples, pad_zeros=False)
+            if chunk is None:
+                time.sleep(0.004)
+                continue
+
+            t0 = time.perf_counter()
+            pre = self._pre_dsp.process(chunk, cfg.dsp, cfg.audio.input_gain_db)
+
+            # Always keep sliding history updated so speech onset has immediate context
+            n = pre.audio.size
+            if n < self._ai_context_buf.size:
+                self._ai_context_buf[:-n] = self._ai_context_buf[n:]
+                self._ai_context_buf[-n:] = pre.audio
+            else:
+                self._ai_context_buf[:] = pre.audio[-self._ai_context_buf.size :]
+
+            infer_ms = 0.0
+            if mode == "bypass":
+                processed = pre.audio if pre.vad_active else np.zeros_like(pre.audio)
+            elif ai_ready:
+                if not pre.vad_active:
+                    # Gaming optimization: skip GPU inference completely during silence!
+                    processed = self._sola.fade_to_silence(block_samples)
+                else:
+                    t_inf = time.perf_counter()
+                    extra_samples = int(self._sr * cfg.audio.extra_context_ms / 1000)
+                    win_len = min(
+                        self._ai_context_buf.size,
+                        extra_samples + block_samples + self._sola.crossfade_samples + self._sola.search_samples,
+                    )
+                    window = self._ai_context_buf[-win_len:].copy()
+                    params = ConversionParams(
+                        pitch_semitones=cfg.dsp.pitch_semitones,
+                        index_rate=cfg.ai.index_rate,
+                        protect=cfg.ai.protect,
+                        rms_mix_rate=cfg.ai.rms_mix_rate,
+                        f0_method=cfg.ai.f0_method_realtime,
+                    )
+                    try:
+                        with self._state_lock:
+                            assert self.ai_engine is not None
+                            converted = self.ai_engine.convert_chunk(window, self._sr, params)
+                        processed = self._sola.process(converted, block_samples)
+                    except Exception as exc:
+                        logger.error("AI inference error, falling back to DSP for chunk: %s", exc)
+                        processed = self._effects.process_pure_dsp(pre.audio, cfg.dsp)
+                    infer_ms = (time.perf_counter() - t_inf) * 1000.0
+                processed = self._effects.process_post(processed, cfg.dsp, cfg.audio.output_gain_db)
+            else:
+                # Pure DSP mode (0 VRAM, ~30-45ms latency)
+                if not pre.vad_active:
+                    processed = np.zeros_like(pre.audio)
+                else:
+                    processed = self._effects.process_pure_dsp(pre.audio, cfg.dsp)
+                processed = self._effects.process_post(processed, cfg.dsp, cfg.audio.output_gain_db)
+
+            proc_ms = (time.perf_counter() - t0) * 1000.0
+            self._out_ring.push(processed)
+            if self._mon_stream is not None and cfg.audio.monitor_enabled:
+                self._mon_ring.push(processed)
+
+            vram_used, vram_total = self._poll_vram()
+            total_lat = block_ms + proc_ms + (cfg.audio.crossfade_ms if ai_ready else 10.0)
+            out_db = rms_db(processed)
+
+            with self._telemetry_lock:
+                self._telemetry.running = True
+                self._telemetry.mode = mode if (mode != "ai" or ai_ready) else "dsp"
+                self._telemetry.input_db = pre.input_db
+                self._telemetry.output_db = out_db
+                self._telemetry.vad_active = pre.vad_active
+                self._telemetry.vad_prob = pre.vad_prob
+                self._telemetry.infer_ms = infer_ms
+                self._telemetry.total_latency_ms = total_lat
+                self._telemetry.vram_used_mb = vram_used
+                self._telemetry.vram_total_mb = vram_total
+                self._telemetry.xruns = self._in_ring.overruns + self._out_ring.underruns
+                self._telemetry.status_text = (
+                    "AI 变声运行中"
+                    if ai_ready
+                    else ("纯 DSP 零显存模式" if mode == "dsp" else "原声直通 (Bypass)")
+                )

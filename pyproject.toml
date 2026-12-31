@@ -1,0 +1,34 @@
+[project]
+name = "mvoice"
+version = "0.1.0"
+description = "Mvoice - 本地实时 AI + DSP 变声器与游戏音效板 (Windows / RTX 4060 优化)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "PySide6>=6.7.0",
+    "PySide6-Fluent-Widgets>=1.7.0",
+    "sounddevice>=0.5.0",
+    "soundfile>=0.12.1",
+    "numpy>=1.26.0,<2.3.0",
+    "scipy>=1.12.0",
+    "pedalboard>=0.9.9",
+    "requests>=2.31.0",
+    "tqdm>=4.66.0",
+    "faiss-cpu>=1.8.0",
+    "transformers>=4.44.0",
+    "safetensors>=0.4.3",
+    "torchfcpe>=0.0.4",
+    "silero-vad>=5.1.2",
+    "onnxruntime>=1.18.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["mvoice*"]

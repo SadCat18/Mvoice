@@ -1,0 +1,185 @@
+"""Core unit and smoke tests for Mvoice audio, DSP, RVC CUDA arch, hotkeys, offline, and UI."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+import torch
+
+from mvoice.audio.devices import detect_vb_cable, list_audio_devices
+from mvoice.audio.sola import SolaStitcher
+from mvoice.audio.soundboard import SoundboardEngine
+from mvoice.audio.stream_engine import AudioRingBuffer
+from mvoice.config import AppConfig
+from mvoice.dsp.effects import DspEffectChain
+from mvoice.dsp.vad_denoise import PreDspProcessor
+from mvoice.engines.rvc_arch import RvcSynthesizer
+from mvoice.hotkeys.win_hotkey import parse_hotkey
+from mvoice.offline.converter import convert_audio_file
+
+
+def test_config_roundtrip(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.dsp.pitch_semitones = 3.5
+    cfg.ai.mode = "ai"
+    cfg.save(cfg_file)
+
+    loaded = AppConfig.load(cfg_file)
+    assert loaded.dsp.pitch_semitones == 3.5
+    assert loaded.ai.mode == "ai"
+    assert len(loaded.presets) >= 4
+
+
+def test_ring_buffer_wraparound() -> None:
+    rb = AudioRingBuffer(16)
+    a = np.arange(10, dtype=np.float32)
+    rb.push(a)
+    p1 = rb.pop(6)
+    assert p1 is not None and np.allclose(p1, a[:6])
+    b = np.arange(10, 20, dtype=np.float32)
+    rb.push(b)
+    p2 = rb.pop(14)
+    assert p2 is not None and np.allclose(p2, np.concatenate([a[6:], b]))
+
+
+def test_sola_stitcher_continuity() -> None:
+    sr = 48000
+    block = 7680
+    cf = 1680
+    search = 720
+    sola = SolaStitcher(crossfade_samples=cf, search_samples=search)
+
+    t = np.arange(block * 3, dtype=np.float32) / sr
+    sine = (0.5 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    out1 = sola.process(sine[: block + cf + search], block)
+    out2 = sola.process(sine[block : block * 2 + cf + search], block)
+    fade = sola.fade_to_silence(block)
+
+    assert out1.shape == (block,)
+    assert out2.shape == (block,)
+    assert fade.shape == (block,)
+    assert np.isfinite(out2).all()
+    assert float(np.max(np.abs(fade[-100:]))) < 1e-5
+
+
+def test_soundboard_preload_and_render(tmp_path: Path) -> None:
+    wav_path = tmp_path / "ding.wav"
+    sr = 48000
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    sig = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    sf.write(str(wav_path), sig, sr)
+
+    sb = SoundboardEngine(sample_rate=sr)
+    dur = sb.preload("c1", wav_path)
+    assert 0.45 <= dur <= 0.55
+    assert sb.play("c1", wav_path, volume=1.0)
+    chunk = sb.render(960)
+    assert chunk.shape == (960,)
+    assert float(np.max(np.abs(chunk))) > 0.1
+    sb.stop_all()
+    assert float(np.max(np.abs(sb.render(960)))) == 0.0
+
+
+def test_pre_dsp_and_effects_chain() -> None:
+    sr = 48000
+    cfg = AppConfig()
+    pre = PreDspProcessor(sample_rate=sr)
+    fx = DspEffectChain(sample_rate=sr)
+
+    silence = np.zeros(4800, dtype=np.float32)
+    res_sil = pre.process(silence, cfg.dsp)
+    assert not res_sil.vad_active
+
+    t = np.arange(9600, dtype=np.float32) / sr
+    tone = (0.3 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+    res_tone = pre.process(tone, cfg.dsp)
+    assert res_tone.audio.shape == tone.shape
+
+    cfg.dsp.pitch_semitones = 4.0
+    cfg.dsp.formant_shift = 0.3
+    cfg.dsp.reverb_wet = 0.15
+    y = fx.process_pure_dsp(res_tone.audio, cfg.dsp)
+    y = fx.process_post(y, cfg.dsp, output_gain_db=0.0)
+    assert y.shape == tone.shape
+    assert np.isfinite(y).all()
+    assert float(np.max(np.abs(y))) <= 1.0
+
+
+def test_rvc_v2_synthesizer_cuda_fp16() -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    is_half = device.type == "cuda"
+
+    # Standard RVC v2 40k config
+    rvc_cfg = [
+        1025, 32, 192, 192, 768, 2, 6, 3, 0, "1",
+        [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+        [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+    ]
+    net = RvcSynthesizer(*rvc_cfg, version="v2", use_f0=True).eval().to(device)
+    if is_half:
+        net = net.half()
+
+    phone = torch.randn(1, 20, 768, device=device, dtype=torch.float16 if is_half else torch.float32)
+    p_len = torch.tensor([20], device=device, dtype=torch.long)
+    pitch = torch.randint(1, 200, (1, 20), device=device, dtype=torch.long)
+    nsff0 = torch.full((1, 20), 220.0, device=device, dtype=torch.float16 if is_half else torch.float32)
+    sid = torch.tensor([0], device=device, dtype=torch.long)
+
+    out = net.infer(phone, p_len, pitch, nsff0, sid)
+    assert out.shape[0] == 1 and out.shape[1] == 1 and out.shape[2] == 20 * 400
+    assert torch.isfinite(out).all()
+
+
+def test_hotkey_parser() -> None:
+    parsed = parse_hotkey("Ctrl+Alt+V")
+    assert parsed is not None
+    assert parsed[1] == ord("V")
+    assert parse_hotkey("F9") is not None
+    assert parse_hotkey("Shift+Numpad1") is not None
+    assert parse_hotkey("") is None
+
+
+def test_device_enumeration_and_vb_cable_check() -> None:
+    ins, outs = list_audio_devices(prefer_wasapi=True)
+    vb = detect_vb_cable()
+    assert isinstance(ins, list) and isinstance(outs, list)
+    assert isinstance(vb.installed, bool)
+
+
+def test_offline_dsp_conversion(tmp_path: Path) -> None:
+    in_wav = tmp_path / "in.wav"
+    out_wav = tmp_path / "out.wav"
+    sr = 48000
+    t = np.arange(sr, dtype=np.float32) / sr
+    sig = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    sf.write(str(in_wav), sig, sr)
+
+    cfg = AppConfig()
+    cfg.dsp.pitch_semitones = 3.0
+    saved = convert_audio_file(in_wav, out_wav, cfg, ai_engine=None, use_ai=False)
+    assert saved.exists()
+    data, out_sr = sf.read(str(saved), dtype="float32")
+    assert out_sr == sr and data.size == sr
+
+
+def test_ui_main_window_smoke() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from mvoice.ui.main_window import MvoiceMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig()
+    cfg.hotkeys.enabled = False
+    win = MvoiceMainWindow(cfg)
+    assert win.voice_page is not None
+    assert win.soundboard_page is not None
+    assert win.offline_page is not None
+    assert win.settings_page is not None
+    win._cleanup()
+    win.close()
+    app.processEvents()
