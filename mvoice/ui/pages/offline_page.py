@@ -127,7 +127,10 @@ class OfflinePage(ScrollArea):
         f_lay.addLayout(out_row)
 
         opt_row = QHBoxLayout()
-        self.use_ai_sw = SwitchButton("使用已加载的 RVC AI 模型")
+        opt_row.addWidget(BodyLabel("使用已加载的 RVC AI 模型"))
+        self.use_ai_sw = SwitchButton()
+        self.use_ai_sw.setOnText("开")
+        self.use_ai_sw.setOffText("关")
         self.use_ai_sw.setChecked(True)
         opt_row.addWidget(self.use_ai_sw)
         opt_row.addStretch(1)

@@ -22,6 +22,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     ScrollArea,
+    SegmentedWidget,
     Slider,
     StrongBodyLabel,
     SubtitleLabel,
@@ -163,14 +164,12 @@ class VoicePage(ScrollArea):
 
         q_lay.addStretch(1)
 
-        self.ai_mode_btn = PushButton(FluentIcon.ROBOT, "AI 音色模式")
-        self.dsp_mode_btn = PushButton(FluentIcon.SPEED_HIGH, "纯 DSP 零显存 (3A省卡)")
+        self.mode_segment = SegmentedWidget()
+        self.mode_segment.addItem("ai", "AI 音色模式", lambda: self.modeSwitchRequested.emit("ai"))
+        self.mode_segment.addItem("dsp", "纯 DSP 零显存 (3A省卡)", lambda: self.modeSwitchRequested.emit("dsp"))
         self.unload_btn = PushButton(FluentIcon.DELETE, "释放显存")
-        self.ai_mode_btn.clicked.connect(lambda: self.modeSwitchRequested.emit("ai"))
-        self.dsp_mode_btn.clicked.connect(lambda: self.modeSwitchRequested.emit("dsp"))
         self.unload_btn.clicked.connect(self.unloadVramRequested.emit)
-        q_lay.addWidget(self.ai_mode_btn)
-        q_lay.addWidget(self.dsp_mode_btn)
+        q_lay.addWidget(self.mode_segment)
         q_lay.addWidget(self.unload_btn)
         root.addWidget(quick_card)
 
@@ -239,13 +238,21 @@ class VoicePage(ScrollArea):
         r_lay.addWidget(StrongBodyLabel("降噪、静音门控与增益"))
 
         sw_row = QHBoxLayout()
-        self.denoise_sw = SwitchButton("AI/频谱降噪")
+        sw_row.setSpacing(10)
+        sw_row.addWidget(BodyLabel("AI/频谱降噪"))
+        self.denoise_sw = SwitchButton()
+        self.denoise_sw.setOnText("开")
+        self.denoise_sw.setOffText("关")
         self.denoise_sw.setChecked(config.dsp.denoise_enabled)
         self.denoise_sw.checkedChanged.connect(self._set_denoise_enabled)
-        self.vad_sw = SwitchButton("VAD 静音省显存")
+        sw_row.addWidget(self.denoise_sw)
+        sw_row.addStretch(1)
+        sw_row.addWidget(BodyLabel("VAD 静音省显存"))
+        self.vad_sw = SwitchButton()
+        self.vad_sw.setOnText("开")
+        self.vad_sw.setOffText("关")
         self.vad_sw.setChecked(config.dsp.vad_enabled)
         self.vad_sw.checkedChanged.connect(self._set_vad_enabled)
-        sw_row.addWidget(self.denoise_sw)
         sw_row.addWidget(self.vad_sw)
         r_lay.addLayout(sw_row)
 
@@ -295,10 +302,10 @@ class VoicePage(ScrollArea):
             self.start_btn.setIcon(FluentIcon.PLAY)
 
     def refresh_mode_buttons(self) -> None:
-        is_ai = self.config.ai.mode == "ai"
-        active_ss = "PushButton { border: 1.5px solid #3B82F6; background-color: rgba(59,130,246,0.22); }"
-        self.ai_mode_btn.setStyleSheet(active_ss if is_ai else "")
-        self.dsp_mode_btn.setStyleSheet("" if is_ai else active_ss)
+        key = "ai" if self.config.ai.mode == "ai" else "dsp"
+        self.mode_segment.blockSignals(True)
+        self.mode_segment.setCurrentItem(key)
+        self.mode_segment.blockSignals(False)
 
     def sync_sliders_from_config(self) -> None:
         self.pitch_slider.set_float(self.config.dsp.pitch_semitones)

@@ -11,6 +11,7 @@ from typing import Callable
 import numpy as np
 import sounddevice as sd
 
+from mvoice.audio.devices import list_audio_devices, resolve_device_id
 from mvoice.audio.sola import SolaStitcher
 from mvoice.audio.soundboard import SoundboardEngine
 from mvoice.config import AppConfig
@@ -185,6 +186,25 @@ class RealtimeAudioEngine:
             t.model_name = self.ai_engine.model_name
         return t
 
+    @staticmethod
+    def _pick_stream_channels(device_id: int | None, is_input: bool, samplerate: int) -> int:
+        """Choose a channel count accepted by WASAPI for `device_id` (avoids PaErrorCode -9998)."""
+        info = sd.query_devices(device_id, kind="input" if is_input else "output")
+        max_ch = int(info["max_input_channels"] if is_input else info["max_output_channels"])
+        if max_ch <= 0:
+            raise RuntimeError(f"设备 '{info['name']}' 不支持{'输入' if is_input else '输出'}。")
+        # Windows WASAPI outputs almost always prefer stereo (2ch); inputs try 1ch then 2ch
+        candidates = [1, 2] if is_input else [2, 1]
+        candidates = [c for c in candidates if c <= max_ch] or [min(2, max_ch)]
+        check_fn = sd.check_input_settings if is_input else sd.check_output_settings
+        for ch in candidates:
+            try:
+                check_fn(device=device_id, channels=ch, dtype="float32", samplerate=samplerate)
+                return ch
+            except Exception:
+                continue
+        return candidates[0]
+
     def start(self) -> None:
         if self.is_running:
             return
@@ -203,15 +223,38 @@ class RealtimeAudioEngine:
         )
         self._ai_context_buf = np.zeros(self._sr * 2, dtype=np.float32)
 
-        in_dev = self.config.audio.input_device_id
-        out_dev = self.config.audio.output_device_id
-        mon_dev = self.config.audio.monitor_device_id
+        # Always re-resolve devices by name to stay immune to USB/Bluetooth index shifts
+        ins, outs = list_audio_devices(prefer_wasapi=True)
+        in_dev = resolve_device_id(
+            ins,
+            self.config.audio.input_device_id,
+            self.config.audio.input_device_name,
+            prefer_virtual=False,
+        )
+        out_dev = resolve_device_id(
+            outs,
+            self.config.audio.output_device_id,
+            self.config.audio.output_device_name,
+            prefer_virtual=True,
+        )
+        mon_dev = resolve_device_id(
+            outs,
+            self.config.audio.monitor_device_id,
+            self.config.audio.monitor_device_name,
+            prefer_virtual=False,
+        )
+        self.config.audio.input_device_id = in_dev
+        self.config.audio.output_device_id = out_dev
+        self.config.audio.monitor_device_id = mon_dev
 
         try:
+            in_ch = self._pick_stream_channels(in_dev, is_input=True, samplerate=self._sr)
+            out_ch = self._pick_stream_channels(out_dev, is_input=False, samplerate=self._sr)
+
             self._in_stream = sd.InputStream(
                 device=in_dev,
                 samplerate=self._sr,
-                channels=1,
+                channels=in_ch,
                 dtype="float32",
                 blocksize=self._hw_block,
                 latency="low",
@@ -220,7 +263,7 @@ class RealtimeAudioEngine:
             self._out_stream = sd.OutputStream(
                 device=out_dev,
                 samplerate=self._sr,
-                channels=1,
+                channels=out_ch,
                 dtype="float32",
                 blocksize=self._hw_block,
                 latency="low",
@@ -231,10 +274,11 @@ class RealtimeAudioEngine:
                 and mon_dev is not None
                 and mon_dev != out_dev
             ):
+                mon_ch = self._pick_stream_channels(mon_dev, is_input=False, samplerate=self._sr)
                 self._mon_stream = sd.OutputStream(
                     device=mon_dev,
                     samplerate=self._sr,
-                    channels=1,
+                    channels=mon_ch,
                     dtype="float32",
                     blocksize=self._hw_block,
                     latency="low",
@@ -299,14 +343,15 @@ class RealtimeAudioEngine:
     def _input_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
         if status:
             self._in_ring.overruns += 1
-        self._in_ring.push(indata[:, 0])
+        mono = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
+        self._in_ring.push(mono)
 
     def _output_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
         voice = self._out_ring.pop(frames, pad_zeros=True)
         assert voice is not None
         sb = self.soundboard.render(frames)
         mixed = np.tanh(voice + sb) if np.any(sb) else voice
-        outdata[:, 0] = mixed
+        outdata[:] = mixed[:, None]
 
     def _monitor_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
         if not self.config.audio.monitor_enabled:
@@ -316,7 +361,7 @@ class RealtimeAudioEngine:
         voice = self._mon_ring.pop(frames, pad_zeros=True)
         assert voice is not None
         mon_gain = db_to_linear(self.config.audio.monitor_gain_db)
-        outdata[:, 0] = np.clip(voice * mon_gain, -1.0, 1.0)
+        outdata[:] = np.clip(voice * mon_gain, -1.0, 1.0)[:, None]
 
     def _poll_vram(self) -> tuple[float, float]:
         now = time.perf_counter()

@@ -200,7 +200,7 @@ class AppConfig:
             else []
         )
 
-        return cls(
+        cfg = cls(
             audio=_merge(AudioSettings, raw.get("audio")),
             dsp=_merge(DspSettings, raw.get("dsp")),
             ai=_merge(AiSettings, raw.get("ai")),
@@ -211,3 +211,49 @@ class AppConfig:
             hf_mirror=str(raw.get("hf_mirror", "https://hf-mirror.com")),
             minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
         )
+        cfg._discover_local_rvc_models()
+        return cfg
+
+    def _discover_local_rvc_models(self) -> None:
+        """Auto-register downloaded RVC models in `models/rvc/` if missing from presets."""
+        if not RVC_DIR.exists():
+            return
+        known_paths = {
+            str(Path(p.model_path).resolve())
+            for p in self.presets
+            if p.model_path and Path(p.model_path).exists()
+        }
+        starter_meta = {
+            "ai-yangyang": ("温柔少女 · 秧秧", 10.0, 0.40, "Ctrl+Alt+5"),
+            "ai-phrolova": ("清冷御姐 · 弗洛洛", 8.0, 0.40, "Ctrl+Alt+6"),
+            "ai-dafeiyu": ("元气萌妹 · 大肥鱼", 11.0, 0.35, "Ctrl+Alt+7"),
+            "ai-nanpiao": ("磁性男声 · 男漂", 0.0, 0.35, "Ctrl+Alt+8"),
+        }
+        discovered: list[VoicePreset] = []
+        for pth in sorted(RVC_DIR.rglob("*.pth")):
+            resolved = str(pth.resolve())
+            if resolved in known_paths:
+                continue
+            parent_name = pth.parent.name
+            idx_files = sorted(pth.parent.glob("*.index"))
+            idx_path = str(idx_files[0]) if idx_files else ""
+            if parent_name in starter_meta:
+                name, pitch, idx_rate, hk = starter_meta[parent_name]
+                pid = parent_name
+            else:
+                name, pitch, idx_rate, hk = pth.stem, 0.0, 0.35 if idx_path else 0.0, ""
+                pid = f"ai-{pth.stem.lower()[:12]}"
+            discovered.append(
+                VoicePreset(
+                    id=pid,
+                    name=name,
+                    mode="ai",
+                    model_path=str(pth),
+                    index_path=idx_path,
+                    pitch_semitones=pitch,
+                    index_rate=idx_rate,
+                    hotkey=hk,
+                )
+            )
+        if discovered:
+            self.presets = discovered + self.presets
