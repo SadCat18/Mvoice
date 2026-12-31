@@ -212,7 +212,42 @@ class AppConfig:
             minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
         )
         cfg._discover_local_rvc_models()
+        cfg._discover_local_soundboard()
         return cfg
+
+    def _discover_local_soundboard(self) -> None:
+        """Auto-register starter clips in `models/soundboard/` if missing from config."""
+        if not SOUNDBOARD_DIR.exists():
+            return
+        known_paths = {
+            str(Path(c.file_path).resolve())
+            for c in self.soundboard
+            if c.file_path and Path(c.file_path).exists()
+        }
+        starter_sb = {
+            "sb_vine_boom.wav": ("sb-vine-boom", "震惊低音炮 (Vine Boom)", "Ctrl+Alt+F1", "#8B5CF6"),
+            "sb_laugh_clap.wav": ("sb-laugh-clap", "哄堂大笑 + 掌声", "Ctrl+Alt+F2", "#F59E0B"),
+            "sb_sad_trombone.wav": ("sb-sad-trombone", "失败滑音 (凉凉)", "Ctrl+Alt+F3", "#64748B"),
+            "sb_badumtss.wav": ("sb-badumtss", "冷笑话鼓点 (Ba-Dum-Tss)", "Ctrl+Alt+F4", "#EC4899"),
+            "sb_censor_beep.wav": ("sb-censor-beep", "消音哔——", "Ctrl+Alt+F5", "#EF4444"),
+            "sb_victory.wav": ("sb-victory", "胜利号角 (Level Up)", "Ctrl+Alt+F6", "#22C55E"),
+            "sb_red_alert.wav": ("sb-red-alert", "紧急警报", "Ctrl+Alt+F7", "#DC2626"),
+            "sb_countdown.wav": ("sb-countdown", "冲锋倒计时 (3-2-1-GO)", "Ctrl+Alt+F8", "#3B82F6"),
+            "sb_ding.wav": ("sb-ding", "答对叮咚", "Ctrl+Alt+F9", "#10B981"),
+        }
+        for fname, (cid, name, hk, color) in starter_sb.items():
+            p = SOUNDBOARD_DIR / fname
+            if p.exists() and str(p.resolve()) not in known_paths:
+                self.soundboard.append(
+                    SoundboardClip(
+                        id=cid,
+                        name=name,
+                        file_path=str(p),
+                        volume=0.85,
+                        hotkey=hk,
+                        color=color,
+                    )
+                )
 
     def _discover_local_rvc_models(self) -> None:
         """Auto-register downloaded RVC models in `models/rvc/` if missing from presets."""
