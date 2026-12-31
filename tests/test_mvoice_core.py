@@ -183,3 +183,31 @@ def test_ui_main_window_smoke() -> None:
     win._cleanup()
     win.close()
     app.processEvents()
+
+
+def test_single_instance_ipc_wake() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtNetwork import QLocalServer
+    from PySide6.QtWidgets import QApplication
+    import main as mvoice_main
+
+    app = QApplication.instance() or QApplication([])
+    test_srv_name = "mvoice-test-ipc-guard"
+    QLocalServer.removeServer(test_srv_name)
+    srv = QLocalServer()
+    assert srv.listen(test_srv_name)
+
+    received: list[str] = []
+
+    def _on_conn() -> None:
+        conn = srv.nextPendingConnection()
+        if conn is not None:
+            conn.waitForReadyRead(200)
+            received.append(bytes(conn.readAll()).decode("utf-8"))
+            conn.close()
+
+    srv.newConnection.connect(_on_conn)
+    assert mvoice_main._signal_existing_instance(test_srv_name)
+    app.processEvents()
+    srv.close()
+    assert len(received) == 1 and received[0] in ("SHOW", "")
