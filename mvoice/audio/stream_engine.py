@@ -139,6 +139,7 @@ class RealtimeAudioEngine:
         self._in_ring = AudioRingBuffer(self._sr * 2)
         self._out_ring = AudioRingBuffer(self._sr * 2)
         self._mon_ring = AudioRingBuffer(self._sr * 2)
+        self._sb_mon_ring = AudioRingBuffer(self._sr * 2)
 
         self._pre_dsp = PreDspProcessor(sample_rate=self._sr)
         self._effects = DspEffectChain(sample_rate=self._sr)
@@ -215,6 +216,7 @@ class RealtimeAudioEngine:
         self._in_ring.clear()
         self._out_ring.clear()
         self._mon_ring.clear()
+        self._sb_mon_ring.clear()
         self._pre_dsp.reset()
         self._pre_dsp.warm_up()
         self._effects.reset()
@@ -270,11 +272,7 @@ class RealtimeAudioEngine:
                 latency="low",
                 callback=self._output_callback,
             )
-            if (
-                self.config.audio.monitor_enabled
-                and mon_dev is not None
-                and mon_dev != out_dev
-            ):
+            if mon_dev is not None and mon_dev != out_dev:
                 mon_ch = self._pick_stream_channels(mon_dev, is_input=False, samplerate=self._sr)
                 self._mon_stream = sd.OutputStream(
                     device=mon_dev,
@@ -351,18 +349,24 @@ class RealtimeAudioEngine:
         voice = self._out_ring.pop(frames, pad_zeros=True)
         assert voice is not None
         sb = self.soundboard.render(frames)
-        mixed = np.tanh(voice + sb) if np.any(sb) else voice
+        has_sb = bool(np.any(sb))
+        if has_sb and self._mon_stream is not None:
+            self._sb_mon_ring.push(sb)
+        mixed = np.tanh(voice + sb) if has_sb else voice
         outdata[:] = mixed[:, None]
 
     def _monitor_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
-        if not self.config.audio.monitor_enabled:
-            outdata.fill(0.0)
+        sb = self._sb_mon_ring.pop(frames, pad_zeros=True)
+        assert sb is not None
+        if self.config.audio.monitor_enabled:
+            voice = self._mon_ring.pop(frames, pad_zeros=True)
+            assert voice is not None
+            mon_gain = db_to_linear(self.config.audio.monitor_gain_db)
+            mixed = np.clip(voice * mon_gain + sb, -1.0, 1.0)
+        else:
             self._mon_ring.clear()
-            return
-        voice = self._mon_ring.pop(frames, pad_zeros=True)
-        assert voice is not None
-        mon_gain = db_to_linear(self.config.audio.monitor_gain_db)
-        outdata[:] = np.clip(voice * mon_gain, -1.0, 1.0)[:, None]
+            mixed = np.clip(sb, -1.0, 1.0)
+        outdata[:] = mixed[:, None]
 
     def _trim_ring_backlog(self, ring: AudioRingBuffer, max_samples: int) -> None:
         avail = ring.available
