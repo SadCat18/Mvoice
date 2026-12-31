@@ -95,18 +95,31 @@ def list_audio_devices(prefer_wasapi: bool = True) -> tuple[list[AudioDeviceInfo
     return inputs, outputs
 
 
+def _virtual_cable_rank(name: str) -> int:
+    """Lower rank is preferred when auto-selecting VB-Cable virtual mic output."""
+    low = name.lower()
+    if "cable input" in low:
+        return 0
+    if "voicemeeter input" in low:
+        return 1
+    if "cable in 16ch" in low:
+        return 2
+    if _is_virtual_device_name(name):
+        return 3
+    return 10
+
+
 def detect_vb_cable() -> VbCableStatus:
     """Detect whether VB-Cable (or VoiceMeeter) virtual routing is installed."""
     inputs, outputs = list_audio_devices(prefer_wasapi=True)
-    cable_in = next(
-        (d for d in outputs if "cable input" in d.name.lower() or "vb-audio" in d.name.lower()),
-        None,
+    virtual_outs = sorted(
+        [d for d in outputs if d.is_virtual_cable],
+        key=lambda d: _virtual_cable_rank(d.name),
     )
-    if cable_in is None:
-        cable_in = next((d for d in outputs if d.is_virtual_cable), None)
+    cable_in = virtual_outs[0] if virtual_outs else None
 
     cable_out = next(
-        (d for d in inputs if "cable output" in d.name.lower() or "vb-audio" in d.name.lower()),
+        (d for d in inputs if "cable output" in d.name.lower()),
         None,
     )
     if cable_out is None:
@@ -137,9 +150,12 @@ def resolve_device_id(
             if d.id == saved_id:
                 return d.id
     if prefer_virtual:
-        for d in devices:
-            if d.is_virtual_cable:
-                return d.id
+        virtuals = sorted(
+            [d for d in devices if d.is_virtual_cable],
+            key=lambda d: _virtual_cable_rank(d.name),
+        )
+        if virtuals:
+            return virtuals[0].id
     # Fallback to system default if present in the filtered list
     try:
         default_in, default_out = sd.default.device
