@@ -266,6 +266,13 @@ class AppConfig:
             "ai-shinchan": ("搞怪 · 蜡笔小新", 6.0, 0.40, "Ctrl+Alt+9"),
             "ai-nahida": ("软萌二次元 · 纳西妲", 12.0, 0.40, "Ctrl+Alt+0"),
             "ai-frieren": ("动漫 · 芙莉莲", 9.0, 0.30, ""),
+            "ai-lanyangyang": ("国漫 · 懒羊羊", 6.0, 0.40, ""),
+            "ai-dingzhen": ("爆梗 · 丁真", 0.0, 0.45, ""),
+            "ai-trump": ("懂王 · 特朗普", -2.0, 0.40, ""),
+            "ai-miku": ("歌姬 · 初音未来", 12.0, 0.35, ""),
+            "ai-manbo": ("鬼畜 · 曼波", 8.0, 0.40, ""),
+            "ai-yansang": ("写实 · 烟嗓男神", -2.0, 0.35, ""),
+            "ai-xuejie": ("写实 · 温柔学姐", 9.0, 0.35, ""),
         }
         discovered: list[VoicePreset] = []
         for pth in sorted(RVC_DIR.rglob("*.pth")):

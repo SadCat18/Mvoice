@@ -40,6 +40,7 @@ class RvcTorchEngine(BaseVoiceEngine):
                 pass
 
         self._hubert = None
+        self._final_proj: torch.nn.Linear | None = None
         self._fcpe = None
         self._net_g: RvcSynthesizer | None = None
         self._index = None
@@ -93,6 +94,23 @@ class RvcTorchEngine(BaseVoiceEngine):
         if self.is_half:
             model = model.half()
         self._hubert = model
+
+        # Load optional 768->256 final_proj for authentic RVC v1 model compatibility
+        bin_path = local_dir / "pytorch_model.bin"
+        if bin_path.exists():
+            try:
+                sd_raw = torch.load(str(bin_path), map_location="cpu", weights_only=True)
+                if "final_proj.weight" in sd_raw and "final_proj.bias" in sd_raw:
+                    proj = torch.nn.Linear(768, 256)
+                    proj.weight.data.copy_(sd_raw["final_proj.weight"])
+                    proj.bias.data.copy_(sd_raw["final_proj.bias"])
+                    proj.eval()
+                    proj = proj.to(self.device)
+                    if self.is_half:
+                        proj = proj.half()
+                    self._final_proj = proj
+            except Exception as exc:
+                logger.debug("Optional final_proj load skipped: %s", exc)
         logger.info("ContentVec loaded on %s (fp16=%s).", self.device, self.is_half)
 
     def _ensure_fcpe(self) -> None:
@@ -147,16 +165,27 @@ class RvcTorchEngine(BaseVoiceEngine):
         if use_f0:
             self._ensure_fcpe()
 
-        # Optional FAISS index
+        # Optional FAISS index (deserialize from bytes so Unicode/Chinese Windows paths always work)
         index = None
         big_npy = None
+        expected_dim = 768 if version == "v2" else 256
         if index_path and Path(index_path).exists():
             try:
                 import faiss
 
-                index = faiss.read_index(str(index_path))
-                big_npy = index.reconstruct_n(0, index.ntotal)
-                logger.info("Loaded FAISS index (%d vectors): %s", index.ntotal, index_path)
+                raw_bytes = Path(index_path).read_bytes()
+                cand_idx = faiss.deserialize_index(np.frombuffer(raw_bytes, dtype=np.uint8))
+                if int(cand_idx.d) != expected_dim:
+                    logger.warning(
+                        "Skipping mismatched FAISS index (%d-dim vs model %d-dim): %s",
+                        cand_idx.d,
+                        expected_dim,
+                        index_path,
+                    )
+                else:
+                    index = cand_idx
+                    big_npy = index.reconstruct_n(0, index.ntotal)
+                    logger.info("Loaded FAISS index (%d vectors): %s", index.ntotal, index_path)
             except Exception as exc:
                 logger.warning("Failed to load FAISS index %s: %s", index_path, exc)
 
@@ -205,6 +234,7 @@ class RvcTorchEngine(BaseVoiceEngine):
         self._model_name = ""
         if not keep_base_assets:
             self._hubert = None
+            self._final_proj = None
             self._fcpe = None
         gc.collect()
         if self.device.type == "cuda":
@@ -296,7 +326,9 @@ class RvcTorchEngine(BaseVoiceEngine):
         else:
             out_h = self._hubert(feats_in, output_hidden_states=True)
             feats = out_h.hidden_states[9]
-            if feats.shape[-1] > 256:
+            if self._final_proj is not None:
+                feats = self._final_proj(feats)
+            elif feats.shape[-1] > 256:
                 feats = feats[..., :256]
 
         feats0 = feats.clone() if (self._use_f0 and params.protect < 0.5) else None
