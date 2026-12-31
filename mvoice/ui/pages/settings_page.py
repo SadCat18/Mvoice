@@ -32,6 +32,7 @@ from mvoice.audio.devices import (
     resolve_device_id,
 )
 from mvoice.config import AppConfig
+from mvoice.engines.rvc_onnx import list_directml_adapters
 from scripts.download_assets import download_contentvec, is_contentvec_ready
 
 
@@ -56,9 +57,10 @@ class _AssetDownloadWorker(QThread):
 
 
 class SettingsPage(ScrollArea):
-    """Audio routing, virtual cable setup, AI base weights, and global hotkeys."""
+    """Audio routing, virtual cable setup, AI engine/DirectML backend, assets, and hotkeys."""
 
     audioDevicesChanged = Signal()
+    engineBackendChanged = Signal()
     hotkeysChanged = Signal()
     configChanged = Signal()
 
@@ -139,10 +141,11 @@ class SettingsPage(ScrollArea):
         r_lay.addWidget(BodyLabel("AI 延迟性能档位 (RTX 4060 推荐 96~128ms)"), 4, 0)
         self.block_combo = ComboBox()
         for ms, label in (
-            (96, "极速低延迟 (96 ms · 竞技推荐)"),
+            (96, "极速低延迟 (96 ms · 4060 竞技推荐)"),
             (128, "均衡流畅 (128 ms · 日常推荐)"),
             (160, "稳定自然 (160 ms)"),
             (192, "高音质稳态 (192 ms)"),
+            (256, "核显兼容大缓冲 (256 ms · Intel DirectML)"),
         ):
             self.block_combo.addItem(label, userData=ms)
         self._select_combo_data(self.block_combo, config.audio.block_ms)
@@ -169,9 +172,35 @@ class SettingsPage(ScrollArea):
         auto_mic_row.addWidget(self.auto_mic_sw)
         r_lay.addLayout(auto_mic_row, 6, 0, 1, 2)
 
-        apply_audio_btn = PrimaryPushButton(FluentIcon.ACCEPT, "应用音频路由设置")
+        osd_row = QHBoxLayout()
+        osd_row.addWidget(BodyLabel("游戏内悬浮提示 (按快捷键切音色/开关变声时角落闪现提示，不抢焦点)"))
+        osd_row.addStretch(1)
+        self.osd_sw = SwitchButton()
+        self.osd_sw.setOnText("开")
+        self.osd_sw.setOffText("关")
+        self.osd_sw.setChecked(config.osd_enabled)
+        self.osd_sw.checkedChanged.connect(self._on_osd_toggled)
+        osd_row.addWidget(self.osd_sw)
+        r_lay.addLayout(osd_row, 7, 0, 1, 2)
+
+        r_lay.addWidget(BodyLabel("AI 推理引擎 (RTX 4060 独显 vs Intel 核显 0 独显占用)"), 8, 0)
+        self.engine_combo = ComboBox()
+        self.engine_combo.addItem("PyTorch CUDA FP16 (RTX 4060 · 最低延迟)", userData="rvc_torch")
+        self.engine_combo.addItem("ONNX DirectML (Intel 核显分流 · 3A 零独显显存)", userData="rvc_onnx")
+        self._select_combo_data(self.engine_combo, config.ai.engine)
+        r_lay.addWidget(self.engine_combo, 8, 1)
+
+        r_lay.addWidget(BodyLabel("DirectML 核显分流目标显卡"), 9, 0)
+        self.dml_combo = ComboBox()
+        self.dml_combo.addItem("自动优先选择 Intel 核显 (推荐)", userData=-1)
+        for did, dname in list_directml_adapters():
+            self.dml_combo.addItem(f"GPU #{did}: {dname}", userData=did)
+        self._select_combo_data(self.dml_combo, config.ai.directml_device_id)
+        r_lay.addWidget(self.dml_combo, 9, 1)
+
+        apply_audio_btn = PrimaryPushButton(FluentIcon.ACCEPT, "应用音频与推理引擎设置")
         apply_audio_btn.clicked.connect(self._apply_audio_settings)
-        r_lay.addWidget(apply_audio_btn, 7, 0)
+        r_lay.addWidget(apply_audio_btn, 10, 0)
         root.addWidget(route_card)
 
         # 3. AI Base Assets Card
@@ -340,10 +369,17 @@ class SettingsPage(ScrollArea):
             self.config.audio.monitor_device_id = mon_id
             self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
 
+    def _on_osd_toggled(self, checked: bool) -> None:
+        self.config.osd_enabled = checked
+        self.configChanged.emit()
+
     def _apply_audio_settings(self, silent: bool = False) -> None:
         in_id = self.in_combo.currentData()
         out_id = self.out_combo.currentData()
         mon_id = self.mon_combo.currentData()
+
+        old_engine = self.config.ai.engine
+        old_dml = self.config.ai.directml_device_id
 
         self.config.audio.input_device_id = in_id
         self.config.audio.input_device_name = next((d.name for d in self._inputs if d.id == in_id), "")
@@ -356,11 +392,17 @@ class SettingsPage(ScrollArea):
         self.config.audio.extra_context_ms = 220 if self.config.audio.block_ms <= 96 else 260
         self.config.audio.auto_switch_default_mic = self.auto_mic_sw.isChecked()
         self.config.ai.unload_vram_on_dsp = self.unload_dsp_sw.isChecked()
+        self.config.ai.engine = str(self.engine_combo.currentData() or "rvc_torch")
+        self.config.ai.directml_device_id = int(
+            self.dml_combo.currentData() if self.dml_combo.currentData() is not None else -1
+        )
 
         self.configChanged.emit()
         self.audioDevicesChanged.emit()
+        if old_engine != self.config.ai.engine or old_dml != self.config.ai.directml_device_id:
+            self.engineBackendChanged.emit()
         if not silent:
-            InfoBar.success("音频设置已生效", "新设备和延迟参数已保存。", parent=self, duration=2500)
+            InfoBar.success("设置已生效", "音频路由与推理引擎参数已保存。", parent=self, duration=2500)
 
     def refresh_asset_status(self) -> None:
         ready = is_contentvec_ready()

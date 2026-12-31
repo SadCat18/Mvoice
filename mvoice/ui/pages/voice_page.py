@@ -101,11 +101,12 @@ class VoicePage(ScrollArea):
     """Main live voice changer control console."""
 
     startStopRequested = Signal()
+    selfTestRequested = Signal()
     voiceToggleRequested = Signal(bool)
     monitorToggleRequested = Signal(bool)
     modeSwitchRequested = Signal(str)  # "ai" | "dsp"
     presetSelected = Signal(str)  # preset id
-    importRvcRequested = Signal(str, str)  # pth_path, index_path
+    importRvcRequested = Signal(str, str)  # pth_or_zip_path, index_path
     savePresetTweaksRequested = Signal()
     unloadVramRequested = Signal()
     deletePresetRequested = Signal(str)
@@ -137,6 +138,11 @@ class VoicePage(ScrollArea):
         )
         hdr.addLayout(title_box)
         hdr.addStretch(1)
+
+        self.self_test_btn = PushButton(FluentIcon.MICROPHONE, "录 5 秒自测回放")
+        self.self_test_btn.setFixedHeight(42)
+        self.self_test_btn.clicked.connect(self.selfTestRequested.emit)
+        hdr.addWidget(self.self_test_btn)
 
         self.start_btn = PrimaryPushButton(FluentIcon.PLAY, "启动实时变声")
         self.start_btn.setFixedHeight(42)
@@ -199,7 +205,7 @@ class VoicePage(ScrollArea):
 
         self.save_tweak_btn = PushButton(FluentIcon.SAVE, "保存当前调音")
         self.save_tweak_btn.clicked.connect(self.savePresetTweaksRequested.emit)
-        self.import_btn = PrimaryPushButton(FluentIcon.ADD, "导入 RVC 模型")
+        self.import_btn = PrimaryPushButton(FluentIcon.ADD, "导入 RVC (.pth / .zip)")
         self.import_btn.clicked.connect(self._on_import_rvc)
         preset_hdr.addWidget(self.save_tweak_btn)
         preset_hdr.addWidget(self.import_btn)
@@ -259,8 +265,16 @@ class VoicePage(ScrollArea):
         r_lay.addWidget(StrongBodyLabel("降噪、静音省卡与增益"))
 
         sw_row = QHBoxLayout()
-        sw_row.setSpacing(10)
-        sw_row.addWidget(BodyLabel("频谱降噪"))
+        sw_row.setSpacing(8)
+        sw_row.addWidget(BodyLabel("AI 去键盘声"))
+        self.ai_denoise_sw = SwitchButton()
+        self.ai_denoise_sw.setOnText("开")
+        self.ai_denoise_sw.setOffText("关")
+        self.ai_denoise_sw.setChecked(config.dsp.ai_denoise_enabled)
+        self.ai_denoise_sw.checkedChanged.connect(self._set_ai_denoise_enabled)
+        sw_row.addWidget(self.ai_denoise_sw)
+        sw_row.addStretch(1)
+        sw_row.addWidget(BodyLabel("静音降噪"))
         self.denoise_sw = SwitchButton()
         self.denoise_sw.setOnText("开")
         self.denoise_sw.setOffText("关")
@@ -268,7 +282,7 @@ class VoicePage(ScrollArea):
         self.denoise_sw.checkedChanged.connect(self._set_denoise_enabled)
         sw_row.addWidget(self.denoise_sw)
         sw_row.addStretch(1)
-        sw_row.addWidget(BodyLabel("VAD 静音省显存"))
+        sw_row.addWidget(BodyLabel("VAD 省显存"))
         self.vad_sw = SwitchButton()
         self.vad_sw.setOnText("开")
         self.vad_sw.setOffText("关")
@@ -414,11 +428,17 @@ class VoicePage(ScrollArea):
 
     def _on_import_rvc(self) -> None:
         pth, _ = QFileDialog.getOpenFileName(
-            self, "选择 RVC v2 模型文件 (.pth)", "", "RVC 模型 (*.pth)"
+            self,
+            "选择 RVC 模型 (.pth) 或模型压缩包 (.zip)",
+            "",
+            "RVC 模型或压缩包 (*.pth *.zip)",
         )
         if not pth:
             return
         pth_path = Path(pth)
+        if pth_path.suffix.lower() == ".zip":
+            self.importRvcRequested.emit(pth, "")
+            return
         candidates = list(pth_path.parent.glob("*.index"))
         index_path = ""
         if len(candidates) == 1:
@@ -454,6 +474,10 @@ class VoicePage(ScrollArea):
 
     def _set_reverb(self, v: float) -> None:
         self.config.dsp.reverb_wet = v
+        self.configChanged.emit()
+
+    def _set_ai_denoise_enabled(self, v: bool) -> None:
+        self.config.dsp.ai_denoise_enabled = v
         self.configChanged.emit()
 
     def _set_denoise_enabled(self, v: bool) -> None:

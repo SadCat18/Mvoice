@@ -1,13 +1,16 @@
-"""Main Fluent Design window with lazy AI engine loading, async preloading, tray, and hotkeys."""
+"""Main Fluent Design window with lazy AI engines (CUDA/DirectML), 5s self-test, ZIP import, OSD, and tray."""
 
 from __future__ import annotations
 
 import atexit
 import logging
 import shutil
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
+import sounddevice as sd
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
@@ -21,18 +24,23 @@ from qfluentwidgets import (
     setThemeColor,
 )
 
+from mvoice.audio.devices import list_audio_devices, resolve_device_id
 from mvoice.audio.soundboard import SoundboardEngine
 from mvoice.audio.stream_engine import RealtimeAudioEngine
 from mvoice.audio.win_default_mic import DefaultMicGuard
 from mvoice.config import BASE_DIR, RVC_DIR, AppConfig, VoicePreset
+from mvoice.dsp.effects import DspEffectChain
+from mvoice.dsp.vad_denoise import PreDspProcessor
+from mvoice.engines.base import BaseVoiceEngine, ConversionParams
 from mvoice.hotkeys.win_hotkey import WinGlobalHotkeyManager
 from mvoice.ui.pages.offline_page import OfflinePage
 from mvoice.ui.pages.settings_page import SettingsPage
 from mvoice.ui.pages.soundboard_page import SoundboardPage
 from mvoice.ui.pages.voice_page import VoicePage
+from mvoice.ui.widgets.osd_toast import GameOsdToast
 
 if TYPE_CHECKING:
-    from mvoice.engines.rvc_torch import RvcTorchEngine
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -43,23 +51,32 @@ class _ModelLoadWorker(QThread):
 
     def __init__(
         self,
-        engine: "RvcTorchEngine | None",
+        engine: BaseVoiceEngine | None,
+        engine_kind: str,
         fp16: bool,
+        directml_device_id: int,
         model_path: str,
         index_path: str,
     ) -> None:
         super().__init__()
         self._engine = engine
+        self._engine_kind = engine_kind
         self._fp16 = fp16
+        self._dml_id = directml_device_id
         self._model_path = model_path
         self._index_path = index_path
 
     def run(self) -> None:
         try:
             if self._engine is None:
-                from mvoice.engines.rvc_torch import RvcTorchEngine
+                if self._engine_kind == "rvc_onnx":
+                    from mvoice.engines.rvc_onnx import RvcOnnxDirectMlEngine
 
-                self._engine = RvcTorchEngine(fp16=self._fp16)
+                    self._engine = RvcOnnxDirectMlEngine(device_id=self._dml_id)
+                else:
+                    from mvoice.engines.rvc_torch import RvcTorchEngine
+
+                    self._engine = RvcTorchEngine(fp16=self._fp16)
             self._engine.load_model(self._model_path, self._index_path)
             self.loaded.emit(self._engine, self._engine.model_name)
         except Exception as exc:
@@ -67,9 +84,14 @@ class _ModelLoadWorker(QThread):
 
 
 class _StartupPreloadWorker(QThread):
-    """Preloads Soundboard PCM clips and warms pure-ONNX Silero VAD off the UI thread."""
+    """Preloads Soundboard PCM clips and warms pure-CPU ONNX VAD + RNNoise off the UI thread."""
 
-    def __init__(self, config: AppConfig, soundboard: SoundboardEngine, audio_engine: RealtimeAudioEngine) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        soundboard: SoundboardEngine,
+        audio_engine: RealtimeAudioEngine,
+    ) -> None:
         super().__init__()
         self._config = config
         self._soundboard = soundboard
@@ -88,15 +110,104 @@ class _StartupPreloadWorker(QThread):
                     pass
 
 
+class _SelfTestWorker(QThread):
+    """Records 5s from physical mic, runs active AI/DSP chain, and plays back to headphones."""
+
+    status_changed = Signal(str)
+    finished_ok = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        ai_engine: BaseVoiceEngine | None,
+    ) -> None:
+        super().__init__()
+        self._config = config
+        self._ai_engine = ai_engine
+
+    def run(self) -> None:
+        try:
+            sr = self._config.audio.sample_rate
+            ins, outs = list_audio_devices(prefer_wasapi=True)
+            in_dev = resolve_device_id(
+                ins,
+                self._config.audio.input_device_id,
+                self._config.audio.input_device_name,
+                prefer_virtual=False,
+            )
+            mon_dev = resolve_device_id(
+                outs,
+                self._config.audio.monitor_device_id,
+                self._config.audio.monitor_device_name,
+                prefer_virtual=False,
+            )
+            if in_dev is None or mon_dev is None:
+                raise RuntimeError("未找到可用的物理麦克风或耳机输出设备。")
+
+            in_info = sd.query_devices(in_dev, kind="input")
+            in_ch = min(2, max(1, int(in_info["max_input_channels"])))
+
+            # Record 5 seconds with live countdown
+            chunks: list[np.ndarray] = []
+            for sec in range(5, 0, -1):
+                self.status_changed.emit(f"正在录音，请正常说话 ({sec}s)...")
+                seg = sd.rec(sr, samplerate=sr, channels=in_ch, device=in_dev, dtype="float32")
+                sd.wait()
+                chunks.append(seg[:, 0] if in_ch == 1 else seg.mean(axis=1))
+
+            raw = np.concatenate(chunks).astype(np.float32)
+
+            self.status_changed.emit("正在应用当前变声管线...")
+            pre = PreDspProcessor(sample_rate=sr)
+            fx = DspEffectChain(sample_rate=sr)
+            dsp_copy = self._config.dsp.__class__(**self._config.dsp.__dict__)
+            dsp_copy.vad_enabled = False
+            cleaned = pre.process(raw, dsp_copy, input_gain_db=self._config.audio.input_gain_db).audio
+
+            if (
+                self._config.ai.mode == "ai"
+                and self._ai_engine is not None
+                and self._ai_engine.is_loaded
+            ):
+                params = ConversionParams(
+                    pitch_semitones=self._config.dsp.pitch_semitones,
+                    index_rate=self._config.ai.index_rate,
+                    protect=self._config.ai.protect,
+                    rms_mix_rate=self._config.ai.rms_mix_rate,
+                    f0_method=self._config.ai.f0_method_realtime,
+                )
+                converted = self._ai_engine.convert_full(cleaned, sr, params)
+            else:
+                converted = fx.process_pure_dsp(cleaned, self._config.dsp, offline=True)
+
+            final = fx.process_post(
+                converted, self._config.dsp, output_gain_db=self._config.audio.output_gain_db
+            )
+
+            self.status_changed.emit("正在回放队友实际听到的变声效果...")
+            out_info = sd.query_devices(mon_dev, kind="output")
+            out_ch = min(2, max(1, int(out_info["max_output_channels"])))
+            playback = np.repeat(final[:, None], out_ch, axis=1)
+            sd.play(playback, samplerate=sr, device=mon_dev)
+            sd.wait()
+            self.finished_ok.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class MvoiceMainWindow(FluentWindow):
-    """Mvoice Win11 Fluent Dark main window (fast <0.6s startup via lazy PyTorch loading)."""
+    """Mvoice Win11 Fluent Dark main window."""
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
         self.config = config
         self._quitting = False
         self._model_loader: _ModelLoadWorker | None = None
-        self.ai_engine: RvcTorchEngine | None = None
+        self._self_tester: _SelfTestWorker | None = None
+        self._was_running_before_selftest = False
+        self.ai_engine: BaseVoiceEngine | None = None
+        self._active_engine_kind: str = config.ai.engine
 
         setTheme(Theme.DARK)
         setThemeColor("#3B82F6")
@@ -115,10 +226,16 @@ class MvoiceMainWindow(FluentWindow):
         self.mic_guard = DefaultMicGuard()
         atexit.register(self._safe_restore_mic)
 
+        # Game-safe non-stealing OSD overlay
+        self.osd = GameOsdToast()
+
         # Navigation pages
         self.voice_page = VoicePage(config, self)
         self.soundboard_page = SoundboardPage(
-            config, self.soundboard, is_stream_running=lambda: self.audio_engine.is_running, parent=self
+            config,
+            self.soundboard,
+            is_stream_running=lambda: self.audio_engine.is_running,
+            parent=self,
         )
         self.offline_page = OfflinePage(config, lambda: self.ai_engine, self)
         self.settings_page = SettingsPage(config, self)
@@ -135,6 +252,7 @@ class MvoiceMainWindow(FluentWindow):
 
         # Wire UI signals
         self.voice_page.startStopRequested.connect(self._toggle_stream)
+        self.voice_page.selfTestRequested.connect(self._start_self_test)
         self.voice_page.voiceToggleRequested.connect(self._set_voice_enabled)
         self.voice_page.monitorToggleRequested.connect(self._set_monitor_enabled)
         self.voice_page.modeSwitchRequested.connect(self._switch_mode)
@@ -150,6 +268,7 @@ class MvoiceMainWindow(FluentWindow):
 
         self.settings_page.configChanged.connect(self._save_config)
         self.settings_page.audioDevicesChanged.connect(self._on_audio_devices_changed)
+        self.settings_page.engineBackendChanged.connect(self._on_engine_backend_changed)
         self.settings_page.hotkeysChanged.connect(self._register_hotkeys)
 
         # Global hotkeys & system tray
@@ -157,15 +276,19 @@ class MvoiceMainWindow(FluentWindow):
         self._register_hotkeys()
         self._setup_tray()
 
-        # Async preload Soundboard + ONNX VAD right after window paints
+        # Async preload Soundboard + ONNX VAD + RNNoise right after window paints
         self._preloader = _StartupPreloadWorker(config, self.soundboard, self.audio_engine)
         QTimer.singleShot(120, self._preloader.start)
 
-        # 50ms telemetry refresh timer (20Hz smooth meters, minimal CPU)
+        # 50ms telemetry & soundboard progress refresh timer
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._refresh_telemetry)
         self._timer.start()
+
+    def _show_osd(self, title: str, subtitle: str = "", accent: str = "#3B82F6") -> None:
+        if self.config.osd_enabled:
+            self.osd.show_message(title, subtitle, accent=accent)
 
     def _load_app_icon(self) -> QIcon:
         for rel in ("mvoice/assets/mvoice.ico", "mvoice/assets/mvoice.png"):
@@ -223,6 +346,7 @@ class MvoiceMainWindow(FluentWindow):
     def _refresh_telemetry(self) -> None:
         t = self.audio_engine.get_telemetry()
         self.voice_page.update_telemetry(t)
+        self.soundboard_page.update_progress(self.soundboard.get_playback_progress())
 
     def _safe_restore_mic(self) -> None:
         if self.config.audio.auto_switch_default_mic:
@@ -254,6 +378,42 @@ class MvoiceMainWindow(FluentWindow):
                 self.voice_page.set_running(False)
                 InfoBar.error("启动失败", str(exc), parent=self, duration=5000)
 
+    def _start_self_test(self) -> None:
+        if self._self_tester is not None and self._self_tester.isRunning():
+            return
+        self._was_running_before_selftest = self.audio_engine.is_running
+        if self._was_running_before_selftest:
+            self.audio_engine.stop()
+            self.voice_page.set_running(False)
+
+        self.voice_page.self_test_btn.setEnabled(False)
+        self.voice_page.start_btn.setEnabled(False)
+        self._self_tester = _SelfTestWorker(self.config, self.ai_engine)
+        self._self_tester.status_changed.connect(
+            lambda txt: self.voice_page.self_test_btn.setText(txt)
+        )
+        self._self_tester.finished_ok.connect(self._on_self_test_done)
+        self._self_tester.failed.connect(self._on_self_test_failed)
+        self._self_tester.start()
+
+    def _on_self_test_done(self) -> None:
+        self.voice_page.self_test_btn.setText("录 5 秒自测回放")
+        self.voice_page.self_test_btn.setEnabled(True)
+        self.voice_page.start_btn.setEnabled(True)
+        if self._was_running_before_selftest:
+            try:
+                self.audio_engine.start()
+                self.voice_page.set_running(True)
+            except Exception:
+                pass
+        InfoBar.success("自测回放完成", "刚刚听到的就是队友/微信对方实际听到的效果！", parent=self, duration=3000)
+
+    def _on_self_test_failed(self, err: str) -> None:
+        self.voice_page.self_test_btn.setText("录 5 秒自测回放")
+        self.voice_page.self_test_btn.setEnabled(True)
+        self.voice_page.start_btn.setEnabled(True)
+        InfoBar.error("自测失败", err, parent=self, duration=4500)
+
     def _set_voice_enabled(self, enabled: bool) -> None:
         self.audio_engine.set_voice_enabled(enabled)
 
@@ -268,6 +428,21 @@ class MvoiceMainWindow(FluentWindow):
             except Exception as exc:
                 InfoBar.error("音频设备重启失败", str(exc), parent=self, duration=4000)
 
+    def _on_engine_backend_changed(self) -> None:
+        """Switch cleanly between PyTorch CUDA FP16 and ONNX DirectML Intel iGPU."""
+        was_ai = self.config.ai.mode == "ai"
+        old_path = self.config.ai.active_model_path
+        old_idx = self.config.ai.active_index_path
+
+        if self.ai_engine is not None:
+            self.ai_engine.unload_model(keep_base_assets=False)
+        self.ai_engine = None
+        self.audio_engine.set_ai_engine(None)
+        self._active_engine_kind = self.config.ai.engine
+
+        if was_ai and old_path and Path(old_path).exists():
+            self._load_rvc_async(old_path, old_idx)
+
     def _switch_mode(self, mode: str) -> None:
         ai_loaded = self.ai_engine is not None and self.ai_engine.is_loaded
         if mode == "ai" and not ai_loaded:
@@ -278,7 +453,11 @@ class MvoiceMainWindow(FluentWindow):
                 )
             else:
                 first_ai = next(
-                    (p for p in self.config.presets if p.mode == "ai" and p.model_path and Path(p.model_path).exists()),
+                    (
+                        p
+                        for p in self.config.presets
+                        if p.mode == "ai" and p.model_path and Path(p.model_path).exists()
+                    ),
                     None,
                 )
                 if first_ai is not None:
@@ -286,7 +465,7 @@ class MvoiceMainWindow(FluentWindow):
                     return
                 InfoBar.warning(
                     "请先导入 RVC 模型",
-                    "请点击「导入 RVC 模型」加载一个音色模型后再切换到 AI 模式。",
+                    "请点击「导入 RVC (.pth / .zip)」加载一个音色模型后再切换到 AI 模式。",
                     parent=self,
                     duration=4000,
                 )
@@ -302,6 +481,9 @@ class MvoiceMainWindow(FluentWindow):
                 parent=self,
                 duration=3000,
             )
+            self._show_osd("⚡ 纯 DSP 零显存模式", "AI 显存已释放 · 3A 省卡", accent="#22C55E")
+        elif mode == "ai":
+            self._show_osd("🤖 AI 音色模式", self.ai_engine.model_name if self.ai_engine else "", accent="#A855F7")
         self.voice_page.refresh_mode_buttons()
         self._save_config()
 
@@ -312,6 +494,7 @@ class MvoiceMainWindow(FluentWindow):
         self.voice_page.refresh_mode_buttons()
         self._save_config()
         InfoBar.success("显存已释放", "AI 权重已从 GPU 卸载，当前为纯 DSP 零显存模式。", parent=self, duration=3000)
+        self._show_osd("🧹 GPU 显存已释放", "已切换至纯 DSP 模式", accent="#22C55E")
 
     def _save_preset_tweaks(self) -> None:
         preset = next(
@@ -327,26 +510,51 @@ class MvoiceMainWindow(FluentWindow):
         self.voice_page.rebuild_presets()
         InfoBar.success("调音已保存", f"已将当前音高/混响参数保存到「{preset.name}」。", parent=self, duration=2500)
 
-    def _import_rvc_model(self, pth_path: str, index_path: str) -> None:
-        src_pth = Path(pth_path)
+    def _import_rvc_model(self, pth_or_zip: str, index_path: str) -> None:
+        src = Path(pth_or_zip)
         RVC_DIR.mkdir(parents=True, exist_ok=True)
-        model_dir = RVC_DIR / src_pth.stem
+        model_dir = RVC_DIR / src.stem
         model_dir.mkdir(parents=True, exist_ok=True)
 
-        dest_pth = model_dir / src_pth.name
-        if src_pth.resolve() != dest_pth.resolve():
-            shutil.copy2(src_pth, dest_pth)
-
+        dest_pth: Path | None = None
         dest_idx = ""
-        if index_path and Path(index_path).exists():
-            src_idx = Path(index_path)
-            target_idx = model_dir / src_idx.name
-            if src_idx.resolve() != target_idx.resolve():
-                shutil.copy2(src_idx, target_idx)
-            dest_idx = str(target_idx)
+
+        if src.suffix.lower() == ".zip":
+            try:
+                with zipfile.ZipFile(src, "r") as zf:
+                    for member in zf.namelist():
+                        if "__MACOSX" in member or member.endswith("/"):
+                            continue
+                        low = member.lower()
+                        if low.endswith(".pth"):
+                            out_p = model_dir / Path(member).name
+                            with zf.open(member) as s, open(out_p, "wb") as d:
+                                d.write(s.read())
+                            dest_pth = out_p
+                        elif low.endswith(".index"):
+                            out_i = model_dir / Path(member).name
+                            with zf.open(member) as s, open(out_i, "wb") as d:
+                                d.write(s.read())
+                            dest_idx = str(out_i)
+            except Exception as exc:
+                InfoBar.error("压缩包解压失败", str(exc), parent=self, duration=5000)
+                return
+            if dest_pth is None:
+                InfoBar.warning("未找到模型文件", "该 .zip 压缩包里不包含 .pth 模型文件。", parent=self, duration=4000)
+                return
+        else:
+            dest_pth = model_dir / src.name
+            if src.resolve() != dest_pth.resolve():
+                shutil.copy2(src, dest_pth)
+            if index_path and Path(index_path).exists():
+                src_idx = Path(index_path)
+                target_idx = model_dir / src_idx.name
+                if src_idx.resolve() != target_idx.resolve():
+                    shutil.copy2(src_idx, target_idx)
+                dest_idx = str(target_idx)
 
         preset = VoicePreset(
-            name=src_pth.stem,
+            name=src.stem,
             mode="ai",
             model_path=str(dest_pth),
             index_path=dest_idx,
@@ -367,9 +575,26 @@ class MvoiceMainWindow(FluentWindow):
             InfoBar.warning("正在加载模型", "请等待当前模型加载完成。", parent=self, duration=2500)
             return
 
-        InfoBar.info("正在加载并预热 RVC 模型...", Path(model_path).stem, parent=self, duration=3000)
+        if self._active_engine_kind != self.config.ai.engine:
+            if self.ai_engine is not None:
+                self.ai_engine.unload_model(keep_base_assets=False)
+            self.ai_engine = None
+            self.audio_engine.set_ai_engine(None)
+            self._active_engine_kind = self.config.ai.engine
+
+        hint = (
+            "正在导出/加载至 Intel 核显 (DirectML)..."
+            if self.config.ai.engine == "rvc_onnx"
+            else "正在加载并预热 RVC 模型..."
+        )
+        InfoBar.info(hint, Path(model_path).stem, parent=self, duration=3500)
         self._model_loader = _ModelLoadWorker(
-            self.ai_engine, self.config.ai.fp16, model_path, index_path
+            self.ai_engine,
+            self.config.ai.engine,
+            self.config.ai.fp16,
+            self.config.ai.directml_device_id,
+            model_path,
+            index_path,
         )
         self._model_loader.loaded.connect(self._on_rvc_loaded)
         self._model_loader.failed.connect(self._on_rvc_failed)
@@ -381,7 +606,9 @@ class MvoiceMainWindow(FluentWindow):
         self.config.ai.mode = "ai"
         self.voice_page.refresh_mode_buttons()
         self._save_config()
-        InfoBar.success("RVC 音色就绪", f"已启用 AI 音色：{name}（GPU 已预热）", parent=self, duration=3500)
+        dev = self.ai_engine.capabilities.device_label if self.ai_engine else ""
+        InfoBar.success("RVC 音色就绪", f"已启用：{name} ({dev})", parent=self, duration=3500)
+        self._show_osd(f"🎤 {name}", f"音高 {self.config.dsp.pitch_semitones:+.1f} · {dev}", accent="#A855F7")
 
     def _on_rvc_failed(self, err: str) -> None:
         self.voice_page.refresh_mode_buttons()
@@ -403,6 +630,11 @@ class MvoiceMainWindow(FluentWindow):
             self._load_rvc_async(preset.model_path, preset.index_path)
         else:
             self._switch_mode("dsp")
+            self._show_osd(
+                f"⚡ {preset.name}",
+                f"纯 DSP · 音高 {preset.pitch_semitones:+.1f}",
+                accent="#22C55E",
+            )
 
         self.voice_page.sync_sliders_from_config()
         self.voice_page.rebuild_presets()
@@ -428,7 +660,7 @@ class MvoiceMainWindow(FluentWindow):
         if hk.toggle_monitor:
             self.hotkey_mgr.register(hk.toggle_monitor, self._hotkey_toggle_monitor)
         if hk.stop_soundboard:
-            self.hotkey_mgr.register(hk.stop_soundboard, self.soundboard.stop_all)
+            self.hotkey_mgr.register(hk.stop_soundboard, self._hotkey_stop_soundboard)
 
         for preset in self.config.presets:
             if preset.hotkey:
@@ -438,13 +670,18 @@ class MvoiceMainWindow(FluentWindow):
         for clip in self.config.soundboard:
             if clip.hotkey:
                 self.hotkey_mgr.register(
-                    clip.hotkey, lambda c=clip: self.soundboard_page.play_clip(c)
+                    clip.hotkey, lambda c=clip: self._hotkey_play_clip(c)
                 )
 
     def _hotkey_toggle_voice(self) -> None:
         new_state = not self.audio_engine.voice_enabled
         self.voice_page.voice_switch.setChecked(new_state)
         self._set_voice_enabled(new_state)
+        self._show_osd(
+            "🎙️ 变声已开启" if new_state else "🔊 已切回原声直通",
+            "快捷键 Ctrl+Alt+V",
+            accent="#3B82F6" if new_state else "#94A3B8",
+        )
 
     def _hotkey_toggle_dsp(self) -> None:
         target = "dsp" if self.config.ai.mode == "ai" else "ai"
@@ -454,6 +691,19 @@ class MvoiceMainWindow(FluentWindow):
         new_state = not self.config.audio.monitor_enabled
         self.voice_page.monitor_switch.setChecked(new_state)
         self._set_monitor_enabled(new_state)
+        self._show_osd(
+            "🎧 耳返监听已开" if new_state else "🎧 耳返监听已关",
+            "快捷键 Ctrl+Alt+M",
+            accent="#38BDF8" if new_state else "#64748B",
+        )
+
+    def _hotkey_stop_soundboard(self) -> None:
+        self.soundboard.stop_all()
+        self._show_osd("⏹ 音效板已停止", "", accent="#EF4444")
+
+    def _hotkey_play_clip(self, clip) -> None:
+        self.soundboard_page.play_clip(clip)
+        self._show_osd(f"🎵 {clip.name}", "音效板播放中", accent=clip.color or "#3B82F6")
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if not self._quitting and self.config.minimize_to_tray and self.tray.isVisible():
@@ -474,6 +724,7 @@ class MvoiceMainWindow(FluentWindow):
         self.hotkey_mgr.unregister_all()
         self.audio_engine.stop()
         self._safe_restore_mic()
+        self.osd.close()
         if self.ai_engine is not None:
             self.ai_engine.unload_model(keep_base_assets=False)
         if self._preloader.isRunning():

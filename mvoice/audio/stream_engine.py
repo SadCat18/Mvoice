@@ -420,6 +420,11 @@ class RealtimeAudioEngine:
 
             t0 = time.perf_counter()
             pre = self._pre_dsp.process(chunk, cfg.dsp, cfg.audio.input_gain_db)
+            self.soundboard.set_ducking(
+                speaking=pre.vad_active,
+                enabled=cfg.audio.soundboard_ducking_enabled,
+                duck_level=cfg.audio.soundboard_ducking_level,
+            )
 
             # Push clean speech or silence into AI sliding history (never feed raw fan noise into RVC!)
             ctx_chunk = pre.audio if pre.vad_active else np.zeros_like(pre.audio)

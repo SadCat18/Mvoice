@@ -39,11 +39,14 @@ class AudioSettings:
     output_gain_db: float = 0.0
     monitor_gain_db: float = 0.0
     auto_switch_default_mic: bool = True
+    soundboard_ducking_enabled: bool = True
+    soundboard_ducking_level: float = 0.38
 
 
 @dataclass
 class DspSettings:
     denoise_enabled: bool = True
+    ai_denoise_enabled: bool = True
     denoise_strength: float = 0.85
     vad_enabled: bool = True
     vad_threshold: float = 0.30
@@ -61,7 +64,7 @@ class DspSettings:
 
 @dataclass
 class AiSettings:
-    engine: str = "rvc_torch"
+    engine: str = "rvc_torch"  # "rvc_torch" | "rvc_onnx"
     mode: str = "dsp"  # "ai" | "dsp" | "bypass"
     active_model_path: str = ""
     active_index_path: str = ""
@@ -72,6 +75,7 @@ class AiSettings:
     rms_mix_rate: float = 0.50
     fp16: bool = True
     unload_vram_on_dsp: bool = True
+    directml_device_id: int = -1  # -1 = auto-select Intel iGPU if available, else 0
 
 
 @dataclass
@@ -96,6 +100,7 @@ class SoundboardClip:
     volume: float = 0.85
     hotkey: str = ""
     color: str = "#3B82F6"
+    loop: bool = False
 
 
 @dataclass
@@ -159,6 +164,7 @@ class AppConfig:
     active_preset_id: str = "dsp-clean"
     hf_mirror: str = "https://hf-mirror.com"
     minimize_to_tray: bool = True
+    osd_enabled: bool = True
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         ensure_dirs()
@@ -211,6 +217,7 @@ class AppConfig:
             active_preset_id=str(raw.get("active_preset_id", "dsp-clean")),
             hf_mirror=str(raw.get("hf_mirror", "https://hf-mirror.com")),
             minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
+            osd_enabled=bool(raw.get("osd_enabled", True)),
         )
         cfg._discover_local_rvc_models()
         cfg._discover_local_soundboard()

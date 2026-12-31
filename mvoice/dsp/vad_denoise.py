@@ -67,6 +67,76 @@ class StreamingSpectralDenoiser:
         return (x * ramp).astype(np.float32)
 
 
+class RnnoiseSpeechDenoiser:
+    """Native 48kHz CPU neural speech denoiser (Xiph RNNoise via pyrnnoise, 0 VRAM).
+
+    Removes mechanical keyboard clicks and laptop fan hiss *during active speech*
+    using exact 480-sample (10ms) FIFO framing for zero boundary clicks.
+    """
+
+    FRAME = 480
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        self.sample_rate = sample_rate
+        self._rn = None
+        self._loaded = False
+        self._in_fifo = np.zeros(0, dtype=np.float32)
+        self._out_fifo = np.zeros(0, dtype=np.float32)
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            from pyrnnoise import RNNoise
+
+            self._rn = RNNoise(sample_rate=48000)
+            logger.info("RNNoise CPU neural denoiser loaded (48kHz, 0 VRAM).")
+        except Exception as exc:
+            logger.warning("pyrnnoise unavailable, skipping neural denoiser: %s", exc)
+            self._rn = None
+
+    def warm_up(self) -> None:
+        self._ensure_loaded()
+
+    def reset(self) -> None:
+        self._in_fifo = np.zeros(0, dtype=np.float32)
+        self._out_fifo = np.zeros(0, dtype=np.float32)
+        if self._rn is not None:
+            try:
+                self._rn.reset()
+            except Exception:
+                pass
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        self._ensure_loaded()
+        if self._rn is None or x.size == 0 or self.sample_rate != 48000:
+            return x.astype(np.float32, copy=False)
+
+        x = np.asarray(x, dtype=np.float32).reshape(-1)
+        self._in_fifo = np.concatenate([self._in_fifo, x])
+
+        n_frames = self._in_fifo.size // self.FRAME
+        if n_frames > 0:
+            take = n_frames * self.FRAME
+            pcm_i16 = np.clip(self._in_fifo[:take] * 32767.0, -32768.0, 32767.0).astype(np.int16)
+            self._in_fifo = self._in_fifo[take:]
+            denoised_parts = [frame.reshape(-1) for _, frame in self._rn.denoise_chunk(pcm_i16)]
+            if denoised_parts:
+                cleaned = np.concatenate(denoised_parts).astype(np.float32) / 32768.0
+                self._out_fifo = np.concatenate([self._out_fifo, cleaned])
+
+        if self._out_fifo.size >= x.size:
+            out = self._out_fifo[: x.size]
+            self._out_fifo = self._out_fifo[x.size :]
+            return out
+        # First-frame priming (at most <10ms)
+        pad = np.zeros(x.size - self._out_fifo.size, dtype=np.float32)
+        out = np.concatenate([pad, self._out_fifo])
+        self._out_fifo = np.zeros(0, dtype=np.float32)
+        return out
+
+
 @dataclass
 class PreDspResult:
     audio: np.ndarray
@@ -84,6 +154,7 @@ class PreDspProcessor:
         self._sos: np.ndarray | None = None
         self._zi: np.ndarray | None = None
         self._denoiser = StreamingSpectralDenoiser(sample_rate=sample_rate)
+        self._rnnoise = RnnoiseSpeechDenoiser(sample_rate=sample_rate)
 
         self._vad_sess = None
         self._vad_state = np.zeros((2, 1, 128), dtype=np.float32)
@@ -96,12 +167,14 @@ class PreDspProcessor:
         self._last_speech_state = False
 
     def warm_up(self) -> None:
-        """Pre-load Silero VAD (pure ONNX Runtime, zero PyTorch) before opening audio streams."""
+        """Pre-load Silero VAD and RNNoise (pure CPU, zero PyTorch) before opening audio streams."""
         self._ensure_vad()
+        self._rnnoise.warm_up()
 
     def reset(self) -> None:
         self._zi = None
         self._denoiser.reset()
+        self._rnnoise.reset()
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._vad_state.fill(0.0)
         self._vad_ctx.fill(0.0)
@@ -212,6 +285,10 @@ class PreDspProcessor:
         if self._sos is not None and self._zi is not None:
             x, self._zi = sosfilt(self._sos, x, zi=self._zi)
             x = x.astype(np.float32, copy=False)
+
+        # 2.5 Optional CPU neural denoiser (RNNoise: removes keyboard/fan noise *during speech*)
+        if getattr(dsp_cfg, "ai_denoise_enabled", True):
+            x = self._rnnoise.process(x)
 
         level_db = rms_db(x)
         above_gate = level_db >= dsp_cfg.noise_gate_db

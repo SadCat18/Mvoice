@@ -1,4 +1,4 @@
-"""Soundboard page: low-latency hotkey audio pads mixed into Virtual Mic."""
+"""Soundboard page: low-latency hotkey pads with looping, progress bar, and voice ducking."""
 
 from __future__ import annotations
 
@@ -21,11 +21,13 @@ from qfluentwidgets import (
     InfoBar,
     LineEdit,
     PrimaryPushButton,
+    ProgressBar,
     PushButton,
     ScrollArea,
     Slider,
-    StrongBodyLabel,
+    SwitchButton,
     TitleLabel,
+    ToggleToolButton,
     ToolButton,
 )
 
@@ -34,7 +36,7 @@ from mvoice.config import SOUNDBOARD_DIR, AppConfig, SoundboardClip
 
 
 class SoundboardPage(ScrollArea):
-    """Interactive Soundboard pad grid with per-clip hotkeys and volume."""
+    """Interactive Soundboard pad grid with loop, progress bars, ducking, and hotkeys."""
 
     configChanged = Signal()
     hotkeysChanged = Signal()
@@ -50,6 +52,8 @@ class SoundboardPage(ScrollArea):
         self.config = config
         self.soundboard = soundboard
         self._is_stream_running = is_stream_running or (lambda: False)
+        self._progress_bars: dict[str, ProgressBar] = {}
+
         self.setObjectName("soundboardPage")
         self.setWidgetResizable(True)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -67,24 +71,28 @@ class SoundboardPage(ScrollArea):
         t_col.setSpacing(2)
         t_col.addWidget(TitleLabel("游戏音效板 (Soundboard)"))
         t_col.addWidget(
-            CaptionLabel("点击或按全局热键立即把音频混入虚拟麦克风，队友可实时听到（支持 WAV/MP3/FLAC/M4A）")
+            CaptionLabel(
+                "点击直接试听或混入虚拟麦，支持单曲循环 BGM、实时进度条与说话自动闪避压低伴奏"
+            )
         )
         hdr.addLayout(t_col)
         hdr.addStretch(1)
 
         self.stop_btn = PushButton(FluentIcon.CLOSE, "全部停止")
         self.stop_btn.clicked.connect(self.soundboard.stop_all)
-        self.add_btn = PrimaryPushButton(FluentIcon.ADD, "添加音效")
+        self.add_btn = PrimaryPushButton(FluentIcon.ADD, "添加音效 / BGM")
         self.add_btn.clicked.connect(self._on_add_clip)
         hdr.addWidget(self.stop_btn)
         hdr.addWidget(self.add_btn)
         root.addLayout(hdr)
 
-        # Master Volume Card
+        # Master Volume & Ducking Card
         vol_card = CardWidget()
         v_lay = QHBoxLayout(vol_card)
-        v_lay.setContentsMargins(16, 10, 16, 10)
-        v_lay.addWidget(BodyLabel("音效板总音量"))
+        v_lay.setContentsMargins(16, 12, 16, 12)
+        v_lay.setSpacing(14)
+
+        v_lay.addWidget(BodyLabel("总音量"))
         self.master_slider = Slider(Qt.Orientation.Horizontal)
         self.master_slider.setRange(0, 150)
         self.master_slider.setValue(90)
@@ -92,6 +100,15 @@ class SoundboardPage(ScrollArea):
         self.master_slider.valueChanged.connect(self._on_master_vol)
         v_lay.addWidget(self.master_slider, 1)
         v_lay.addWidget(self.master_lbl)
+
+        v_lay.addSpacing(12)
+        v_lay.addWidget(BodyLabel("说话自动压低 BGM"))
+        self.duck_sw = SwitchButton()
+        self.duck_sw.setOnText("开")
+        self.duck_sw.setOffText("关")
+        self.duck_sw.setChecked(config.audio.soundboard_ducking_enabled)
+        self.duck_sw.checkedChanged.connect(self._on_duck_changed)
+        v_lay.addWidget(self.duck_sw)
         root.addWidget(vol_card)
 
         # Pad grid
@@ -101,7 +118,7 @@ class SoundboardPage(ScrollArea):
         self.grid.setSpacing(12)
         root.addWidget(self.grid_host)
 
-        self.empty_hint = CaptionLabel("还没有音效卡片，点击右上角「添加音效」导入任意搞笑音频或语音包。")
+        self.empty_hint = CaptionLabel("还没有音效卡片，点击右上角「添加音效 / BGM」导入任意音频。")
         root.addWidget(self.empty_hint)
         root.addStretch(1)
 
@@ -111,10 +128,20 @@ class SoundboardPage(ScrollArea):
         self.master_lbl.setText(f"{val}%")
         self.soundboard.set_master_volume(val / 100.0)
 
+    def _on_duck_changed(self, checked: bool) -> None:
+        self.config.audio.soundboard_ducking_enabled = checked
+        self.configChanged.emit()
+
+    def update_progress(self, progress_map: dict[str, float]) -> None:
+        for cid, bar in self._progress_bars.items():
+            val = int(round(progress_map.get(cid, 0.0) * 100))
+            if bar.value() != val:
+                bar.setValue(val)
+
     def _on_add_clip(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self,
-            "选择音效音频文件",
+            "选择音效或 BGM 音频文件",
             "",
             "音频文件 (*.wav *.mp3 *.flac *.ogg *.m4a *.aac)",
         )
@@ -138,16 +165,17 @@ class SoundboardPage(ScrollArea):
         if added:
             self.configChanged.emit()
             self.rebuild_grid()
-            InfoBar.success("已添加音效", f"成功导入 {added} 个音效并预加载到内存。", parent=self, duration=2500)
+            InfoBar.success("已添加音效", f"成功导入 {added} 个音频并预加载到内存。", parent=self, duration=2500)
 
     def play_clip(self, clip: SoundboardClip) -> None:
         if self._is_stream_running():
-            ok = self.soundboard.play(clip.id, clip.file_path, volume=clip.volume)
+            ok = self.soundboard.play(clip.id, clip.file_path, volume=clip.volume, loop=clip.loop)
         else:
             ok = self.soundboard.play_local_preview(
                 clip.id,
                 clip.file_path,
                 volume=clip.volume,
+                loop=clip.loop,
                 device_id=self.config.audio.monitor_device_id,
                 device_name=self.config.audio.monitor_device_name,
             )
@@ -155,6 +183,7 @@ class SoundboardPage(ScrollArea):
             InfoBar.warning("播放失败", f"无法播放音频: {clip.name}", parent=self, duration=3000)
 
     def rebuild_grid(self) -> None:
+        self._progress_bars.clear()
         while self.grid.count():
             item = self.grid.takeAt(0)
             w = item.widget()
@@ -177,21 +206,39 @@ class SoundboardPage(ScrollArea):
         lay.setSpacing(8)
 
         play_btn = PrimaryPushButton(FluentIcon.VOLUME, clip.name)
-        play_btn.setFixedHeight(42)
+        play_btn.setFixedHeight(40)
         play_btn.clicked.connect(lambda _=False, c=clip: self.play_clip(c))
         lay.addWidget(play_btn)
 
+        # Live thin playback progress bar
+        pbar = ProgressBar()
+        pbar.setRange(0, 100)
+        pbar.setValue(0)
+        pbar.setFixedHeight(4)
+        self._progress_bars[clip.id] = pbar
+        lay.addWidget(pbar)
+
         hk_row = QHBoxLayout()
+        hk_row.setSpacing(6)
         hk_edit = LineEdit()
         hk_edit.setPlaceholderText("热键如 Ctrl+Alt+F1")
         hk_edit.setText(clip.hotkey)
         hk_edit.editingFinished.connect(
             lambda e=hk_edit, c=clip: self._update_hotkey(c, e.text().strip())
         )
+        loop_btn = ToggleToolButton(FluentIcon.SYNC)
+        loop_btn.setFixedSize(34, 34)
+        loop_btn.setChecked(clip.loop)
+        loop_btn.setToolTip("单曲循环播放 (BGM 模式)")
+        loop_btn.toggled.connect(lambda checked, c=clip: self._update_loop(c, checked))
+
         del_btn = ToolButton(FluentIcon.DELETE)
         del_btn.setFixedSize(34, 34)
+        del_btn.setToolTip("删除音效")
         del_btn.clicked.connect(lambda _=False, cid=clip.id: self._delete_clip(cid))
+
         hk_row.addWidget(hk_edit, 1)
+        hk_row.addWidget(loop_btn)
         hk_row.addWidget(del_btn)
         lay.addLayout(hk_row)
 
@@ -210,6 +257,10 @@ class SoundboardPage(ScrollArea):
             clip.hotkey = hk
             self.configChanged.emit()
             self.hotkeysChanged.emit()
+
+    def _update_loop(self, clip: SoundboardClip, loop: bool) -> None:
+        clip.loop = loop
+        self.configChanged.emit()
 
     def _update_clip_vol(self, clip: SoundboardClip, vol: float) -> None:
         clip.volume = vol

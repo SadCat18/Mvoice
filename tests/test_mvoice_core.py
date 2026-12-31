@@ -211,3 +211,57 @@ def test_single_instance_ipc_wake() -> None:
     app.processEvents()
     srv.close()
     assert len(received) == 1 and received[0] in ("SHOW", "")
+
+
+def test_rnnoise_cpu_speech_denoiser() -> None:
+    from mvoice.dsp.vad_denoise import RnnoiseSpeechDenoiser
+
+    rn = RnnoiseSpeechDenoiser(sample_rate=48000)
+    t = np.arange(4800, dtype=np.float32) / 48000.0
+    sig = (0.25 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+    out = rn.process(sig)
+    assert out.shape == sig.shape
+    assert np.isfinite(out).all()
+
+
+def test_soundboard_loop_ducking_and_progress(tmp_path: Path) -> None:
+    wav_path = tmp_path / "loop_bgm.wav"
+    sr = 48000
+    sig = np.full(2400, 0.5, dtype=np.float32)  # 50ms constant signal
+    sf.write(str(wav_path), sig, sr)
+
+    sb = SoundboardEngine(sample_rate=sr)
+    sb.preload("bgm", wav_path)
+    assert sb.play("bgm", wav_path, volume=1.0, loop=True)
+
+    # Render more than 1 full cycle to verify loop wraparound
+    chunk1 = sb.render(3000)
+    assert chunk1.shape == (3000,)
+    assert sb.is_clip_playing("bgm")
+    prog = sb.get_playback_progress()
+    assert "bgm" in prog and 0.0 <= prog["bgm"] <= 1.0
+
+    # Verify voice-activated ducking reduces output amplitude smoothly
+    sb.set_ducking(speaking=True, enabled=True, duck_level=0.3)
+    for _ in range(8):
+        ducked = sb.render(480)
+    assert float(np.mean(np.abs(ducked))) < float(np.mean(np.abs(chunk1))) * 0.6
+    sb.stop_all()
+
+
+def test_osd_toast_and_directml_discovery() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from mvoice.engines.rvc_onnx import list_directml_adapters, pick_intel_igpu_device_id
+    from mvoice.ui.widgets.osd_toast import GameOsdToast
+
+    app = QApplication.instance() or QApplication([])
+    osd = GameOsdToast()
+    osd.show_message("测试提示", "AI 变声", accent="#A855F7", duration_ms=100)
+    app.processEvents()
+    osd.close()
+
+    adapters = list_directml_adapters()
+    did, name = pick_intel_igpu_device_id(-1)
+    assert isinstance(adapters, list)
+    assert isinstance(did, int) and isinstance(name, str)
