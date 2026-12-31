@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from pedalboard import (
+    Compressor,
     Gain,
     HighShelfFilter,
     Limiter,
@@ -43,10 +44,19 @@ class DspEffectChain:
         self._eq_mid = PeakFilter(cutoff_frequency_hz=1200.0, gain_db=0.0, q=1.0)
         self._eq_high = HighShelfFilter(cutoff_frequency_hz=4500.0, gain_db=0.0)
         self._reverb = Reverb(room_size=0.35, damping=0.55, wet_level=0.0, dry_level=1.0)
+        self._comp = Compressor(threshold_db=-16.0, ratio=2.4, attack_ms=8.0, release_ms=110.0)
         self._gain = Gain(gain_db=0.0)
         self._limiter = Limiter(threshold_db=-1.0, release_ms=60.0)
         self._post_board = Pedalboard(
-            [self._eq_low, self._eq_mid, self._eq_high, self._reverb, self._gain, self._limiter]
+            [
+                self._eq_low,
+                self._eq_mid,
+                self._eq_high,
+                self._reverb,
+                self._comp,
+                self._gain,
+                self._limiter,
+            ]
         )
 
     def reset(self) -> None:

@@ -263,6 +263,13 @@ class RvcTorchEngine(BaseVoiceEngine):
                 output_interp_target_length=target_len,
             )
         f0 = f0.squeeze(0).squeeze(-1)  # (T,)
+        # 3-tap median smoothing on voiced F0 frames removes single-frame octave glitches ("电音")
+        if f0.numel() >= 3:
+            voiced_mask = f0 > 1.0
+            f0_pad = F.pad(f0.unsqueeze(0).unsqueeze(0), (1, 1), mode="replicate").squeeze(0).squeeze(0)
+            stacked = torch.stack([f0_pad[:-2], f0_pad[1:-1], f0_pad[2:]], dim=0)
+            f0_med = torch.median(stacked, dim=0).values
+            f0 = torch.where(voiced_mask, f0_med, f0)
         if abs(pitch_semitones) > 1e-3:
             f0 = f0 * (2.0 ** (pitch_semitones / 12.0))
 
@@ -296,10 +303,11 @@ class RvcTorchEngine(BaseVoiceEngine):
 
         rms_src = _env(src)
         rms_out = _env(out)
-        ratio = np.power(np.maximum(rms_src, 1e-5), 1.0 - mix_rate) * np.power(
-            np.maximum(rms_out, 1e-5), mix_rate - 1.0
+        # Never crush clear RVC speech down to whisper volume when mic input is quiet
+        ratio = np.power(np.maximum(rms_src, 1e-4), 1.0 - mix_rate) * np.power(
+            np.maximum(rms_out, 1e-4), mix_rate - 1.0
         )
-        return np.clip(out * np.clip(ratio, 0.2, 4.0), -1.0, 1.0).astype(np.float32)
+        return np.clip(out * np.clip(ratio, 0.55, 3.0), -0.98, 0.98).astype(np.float32)
 
     @torch.inference_mode()
     def convert_chunk(
