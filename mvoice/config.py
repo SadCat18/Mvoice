@@ -35,7 +35,7 @@ class AudioSettings:
     block_ms: int = 160
     crossfade_ms: int = 35
     extra_context_ms: int = 400
-    input_gain_db: float = 0.0
+    input_gain_db: float = 6.0
     output_gain_db: float = 0.0
     monitor_gain_db: float = -3.0
 
@@ -43,10 +43,10 @@ class AudioSettings:
 @dataclass
 class DspSettings:
     denoise_enabled: bool = True
-    denoise_strength: float = 0.65
+    denoise_strength: float = 0.55
     vad_enabled: bool = True
-    vad_threshold: float = 0.45
-    noise_gate_db: float = -48.0
+    vad_threshold: float = 0.25
+    noise_gate_db: float = -58.0
     highpass_hz: float = 80.0
     pitch_semitones: float = 0.0
     formant_shift: float = 0.0

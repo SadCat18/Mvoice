@@ -228,8 +228,17 @@ class SettingsPage(ScrollArea):
         root.addWidget(hk_card)
         root.addStretch(1)
 
+        self._populating_devices = False
         self.refresh_devices()
         self.refresh_asset_status()
+        self.in_combo.currentIndexChanged.connect(self._on_device_combo_changed)
+        self.out_combo.currentIndexChanged.connect(self._on_device_combo_changed)
+        self.mon_combo.currentIndexChanged.connect(self._on_device_combo_changed)
+
+    def _on_device_combo_changed(self) -> None:
+        if self._populating_devices:
+            return
+        self._apply_audio_settings(silent=True)
 
     def _select_combo_data(self, combo: ComboBox, target) -> None:
         for i in range(combo.count()):
@@ -238,6 +247,13 @@ class SettingsPage(ScrollArea):
                 return
 
     def refresh_devices(self) -> None:
+        self._populating_devices = True
+        try:
+            self._refresh_devices_inner()
+        finally:
+            self._populating_devices = False
+
+    def _refresh_devices_inner(self) -> None:
         self._inputs, self._outputs = list_audio_devices(prefer_wasapi=True)
         vb = detect_vb_cable()
 
@@ -304,7 +320,7 @@ class SettingsPage(ScrollArea):
             self.config.audio.monitor_device_id = mon_id
             self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
 
-    def _apply_audio_settings(self) -> None:
+    def _apply_audio_settings(self, silent: bool = False) -> None:
         in_id = self.in_combo.currentData()
         out_id = self.out_combo.currentData()
         mon_id = self.mon_combo.currentData()
@@ -320,7 +336,8 @@ class SettingsPage(ScrollArea):
 
         self.configChanged.emit()
         self.audioDevicesChanged.emit()
-        InfoBar.success("音频设置已生效", "新设备和延迟参数已保存。", parent=self, duration=2500)
+        if not silent:
+            InfoBar.success("音频设置已生效", "新设备和延迟参数已保存。", parent=self, duration=2500)
 
     def refresh_asset_status(self) -> None:
         ready = is_contentvec_ready()

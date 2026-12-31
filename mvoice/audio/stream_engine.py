@@ -216,6 +216,7 @@ class RealtimeAudioEngine:
         self._out_ring.clear()
         self._mon_ring.clear()
         self._pre_dsp.reset()
+        self._pre_dsp.warm_up()
         self._effects.reset()
         self._sola = SolaStitcher(
             crossfade_samples=int(self._sr * self.config.audio.crossfade_ms / 1000),
@@ -363,6 +364,11 @@ class RealtimeAudioEngine:
         mon_gain = db_to_linear(self.config.audio.monitor_gain_db)
         outdata[:] = np.clip(voice * mon_gain, -1.0, 1.0)[:, None]
 
+    def _trim_ring_backlog(self, ring: AudioRingBuffer, max_samples: int) -> None:
+        avail = ring.available
+        if avail > max_samples:
+            ring.pop(avail - max_samples, pad_zeros=False)
+
     def _poll_vram(self) -> tuple[float, float]:
         now = time.perf_counter()
         if now - self._last_vram_poll < 1.0:
@@ -398,6 +404,8 @@ class RealtimeAudioEngine:
                 block_ms = 32
             block_samples = int(self._sr * block_ms / 1000)
 
+            # Keep input queue bounded so startup/GC hiccups never cause permanent latency drift
+            self._trim_ring_backlog(self._in_ring, block_samples * 2)
             chunk = self._in_ring.pop(block_samples, pad_zeros=False)
             if chunk is None:
                 time.sleep(0.004)
@@ -416,9 +424,9 @@ class RealtimeAudioEngine:
 
             infer_ms = 0.0
             if mode == "bypass":
-                processed = pre.audio if pre.vad_active else np.zeros_like(pre.audio)
+                processed = pre.audio
             elif ai_ready:
-                if not pre.vad_active:
+                if cfg.dsp.vad_enabled and not pre.vad_active:
                     # Gaming optimization: skip GPU inference completely during silence!
                     processed = self._sola.fade_to_silence(block_samples)
                 else:
@@ -447,16 +455,15 @@ class RealtimeAudioEngine:
                     infer_ms = (time.perf_counter() - t_inf) * 1000.0
                 processed = self._effects.process_post(processed, cfg.dsp, cfg.audio.output_gain_db)
             else:
-                # Pure DSP mode (0 VRAM, ~30-45ms latency)
-                if not pre.vad_active:
-                    processed = np.zeros_like(pre.audio)
-                else:
-                    processed = self._effects.process_pure_dsp(pre.audio, cfg.dsp)
+                # Pure DSP mode (0 VRAM, ~30-45ms latency): only apply soft gate, never hard-drop speech
+                processed = self._effects.process_pure_dsp(pre.audio, cfg.dsp)
                 processed = self._effects.process_post(processed, cfg.dsp, cfg.audio.output_gain_db)
 
             proc_ms = (time.perf_counter() - t0) * 1000.0
+            self._trim_ring_backlog(self._out_ring, block_samples * 2)
             self._out_ring.push(processed)
             if self._mon_stream is not None and cfg.audio.monitor_enabled:
+                self._trim_ring_backlog(self._mon_ring, block_samples * 2)
                 self._mon_ring.push(processed)
 
             vram_used, vram_total = self._poll_vram()

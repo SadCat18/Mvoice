@@ -114,8 +114,12 @@ class PreDspProcessor:
         self._vad_loaded = False
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._hangover_samples_left = 0
-        self._hangover_ms = 280
+        self._hangover_ms = 380
         self._last_speech_state = False
+
+    def warm_up(self) -> None:
+        """Pre-load Silero VAD before opening audio streams to avoid startup latency backlog."""
+        self._ensure_vad()
 
     def reset(self) -> None:
         self._zi = None
@@ -169,7 +173,9 @@ class PreDspProcessor:
         else:
             audio_16k = audio_48k.astype(np.float32, copy=False)
 
-        self._vad_16k_buf = np.concatenate([self._vad_16k_buf, audio_16k])
+        # Gentle +12 dB probe boost so quiet laptop mic arrays trigger Silero VAD reliably
+        vad_probe = np.clip(audio_16k * 4.0, -1.0, 1.0)
+        self._vad_16k_buf = np.concatenate([self._vad_16k_buf, vad_probe])
         max_prob = 0.0
         ran = False
         try:
