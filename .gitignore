@@ -12,4 +12,5 @@ models/rvc/*
 models/soundboard/*
 !models/soundboard/.gitkeep
 config.json
+downloads/
 *.log
