@@ -165,7 +165,7 @@ class RealtimeAudioEngine:
         self._on_error: Callable[[str], None] | None = None
         self._last_vram_poll = 0.0
         self._prev_ai_active = False
-        self._warmed_key: tuple[int, int, str, int] = (0, 0, "", 0)
+        self._warmed_key: tuple[int, str, int, str, int] = (0, "", 0, "", 0)
         self._prev_raw_chunk: np.ndarray | None = None
         self._prev_vad_active: bool = False
         self._last_speech_ts: float = time.perf_counter()
@@ -361,7 +361,8 @@ class RealtimeAudioEngine:
     def _input_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
         if status:
             self._in_ring.overruns += 1
-        mono = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
+        # Use ch0 directly instead of L+R average to avoid negative-correlation phase cancellation on array mics
+        mono = indata[:, 0]
         self._in_ring.push(mono)
         if self._in_ring.available >= self._wanted_block:
             self._in_ready.set()
@@ -437,9 +438,15 @@ class RealtimeAudioEngine:
             self._trim_ring_backlog(self._in_ring, max(block_samples * 2, int(self._sr * 0.16)))
             chunk = self._in_ring.pop(block_samples, pad_zeros=False)
             if chunk is None:
-                # One-time CUDA TLS + CUDA Graph warmup on the worker thread for the active shape
+                # One-time CUDA TLS + CUDA Graph warmup on the worker thread for the active (engine, model, block, f0, formant)
                 formant_q = int(round(cfg.dsp.formant_shift * 20))
-                warm_key = (id(self.ai_engine), block_ms, cfg.ai.f0_method_realtime, formant_q)
+                warm_key = (
+                    id(self.ai_engine),
+                    self.ai_engine.model_name if self.ai_engine is not None else "",
+                    block_ms,
+                    cfg.ai.f0_method_realtime,
+                    formant_q,
+                )
                 if ai_ready and warm_key != self._warmed_key:
                     self._warmed_key = warm_key
                     try:

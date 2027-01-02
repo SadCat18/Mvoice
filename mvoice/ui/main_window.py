@@ -111,8 +111,46 @@ class _StartupPreloadWorker(QThread):
                     pass
 
 
+def _record_continuous_mono(
+    device_id: int,
+    sample_rate: int,
+    duration_sec: int,
+    status_cb,
+    prompt_prefix: str,
+) -> np.ndarray:
+    """Record unbroken mono audio via a single WASAPI stream (discards Realtek 450ms wakeup zeros!)."""
+    import time as _time
+
+    in_ch = RealtimeAudioEngine._pick_stream_channels(device_id, is_input=True, samplerate=sample_rate)
+    buf: list[np.ndarray] = []
+
+    def _cb(indata: np.ndarray, frames: int, time_info, status) -> None:
+        buf.append(indata[:, 0].copy())
+
+    with sd.InputStream(
+        device=device_id,
+        samplerate=sample_rate,
+        channels=in_ch,
+        dtype="float32",
+        blocksize=int(sample_rate * 0.02),
+        callback=_cb,
+    ):
+        # Discard Realtek / USB mic initial hardware wakeup silence (~450ms)
+        status_cb("准备麦克风...")
+        _time.sleep(0.45)
+        buf.clear()
+        for sec in range(duration_sec, 0, -1):
+            status_cb(f"{prompt_prefix} ({sec}s)...")
+            _time.sleep(1.0)
+
+    if not buf:
+        return np.zeros(sample_rate * duration_sec, dtype=np.float32)
+    raw = np.concatenate(buf).astype(np.float32)
+    return raw[: sample_rate * duration_sec]
+
+
 class _SelfTestWorker(QThread):
-    """Records 5s from physical mic, runs active AI/DSP chain, and plays back to headphones."""
+    """Records 5s continuously from physical mic, runs active AI/DSP chain, and plays back to headphones."""
 
     status_changed = Signal(str)
     finished_ok = Signal()
@@ -146,18 +184,9 @@ class _SelfTestWorker(QThread):
             if in_dev is None or mon_dev is None:
                 raise RuntimeError("未找到可用的物理麦克风或耳机输出设备。")
 
-            in_info = sd.query_devices(in_dev, kind="input")
-            in_ch = min(2, max(1, int(in_info["max_input_channels"])))
-
-            # Record 5 seconds with live countdown
-            chunks: list[np.ndarray] = []
-            for sec in range(5, 0, -1):
-                self.status_changed.emit(f"正在录音，请正常说话 ({sec}s)...")
-                seg = sd.rec(sr, samplerate=sr, channels=in_ch, device=in_dev, dtype="float32")
-                sd.wait()
-                chunks.append(seg[:, 0] if in_ch == 1 else seg.mean(axis=1))
-
-            raw = np.concatenate(chunks).astype(np.float32)
+            raw = _record_continuous_mono(
+                in_dev, sr, 5, self.status_changed.emit, "正在录音，请正常说话"
+            )
 
             self.status_changed.emit("正在应用当前变声管线...")
             pre = PreDspProcessor(sample_rate=sr)
@@ -188,8 +217,7 @@ class _SelfTestWorker(QThread):
             )
 
             self.status_changed.emit("正在回放队友实际听到的变声效果...")
-            out_info = sd.query_devices(mon_dev, kind="output")
-            out_ch = min(2, max(1, int(out_info["max_output_channels"])))
+            out_ch = RealtimeAudioEngine._pick_stream_channels(mon_dev, is_input=False, samplerate=sr)
             playback = np.repeat(final[:, None], out_ch, axis=1)
             sd.play(playback, samplerate=sr, device=mon_dev)
             sd.wait()
@@ -199,7 +227,7 @@ class _SelfTestWorker(QThread):
 
 
 class _PitchCalibrateWorker(QThread):
-    """Records 3s of normal speech, estimates speaking F0, and recommends pitch + formant."""
+    """Records 3s of continuous normal speech, estimates speaking F0, and recommends pitch + formant."""
 
     status_changed = Signal(str)
     finished_ok = Signal(float, float, float, str)  # user_f0, rec_pitch, rec_formant, preset_name
@@ -221,16 +249,10 @@ class _PitchCalibrateWorker(QThread):
             )
             if in_dev is None:
                 raise RuntimeError("未找到可用的物理麦克风设备。")
-            in_info = sd.query_devices(in_dev, kind="input")
-            in_ch = min(2, max(1, int(in_info["max_input_channels"])))
 
-            chunks: list[np.ndarray] = []
-            for sec in range(3, 0, -1):
-                self.status_changed.emit(f"请正常说话测音高 ({sec}s)...")
-                seg = sd.rec(sr, samplerate=sr, channels=in_ch, device=in_dev, dtype="float32")
-                sd.wait()
-                chunks.append(seg[:, 0] if in_ch == 1 else seg.mean(axis=1))
-            raw = np.concatenate(chunks).astype(np.float32)
+            raw = _record_continuous_mono(
+                in_dev, sr, 3, self.status_changed.emit, "请正常说话测音高"
+            )
 
             self.status_changed.emit("正在分析声线基频...")
             user_f0, _ = estimate_speaking_f0(raw, sample_rate=sr)
@@ -691,6 +713,8 @@ class MvoiceMainWindow(FluentWindow):
             self.audio_engine.set_ai_engine(None)
             self._active_engine_kind = self.config.ai.engine
 
+        # Detach engine from live audio worker while swapping weights to avoid CUDA Graph race conditions
+        self.audio_engine.set_ai_engine(None)
         hint = (
             "正在导出/加载至 Intel 核显 (DirectML)..."
             if self.config.ai.engine == "rvc_onnx"
@@ -720,6 +744,8 @@ class MvoiceMainWindow(FluentWindow):
         self._show_osd(f"🎤 {name}", f"音高 {self.config.dsp.pitch_semitones:+.1f} · {dev}", accent="#A855F7")
 
     def _on_rvc_failed(self, err: str) -> None:
+        if self.ai_engine is not None and self.ai_engine.is_loaded:
+            self.audio_engine.set_ai_engine(self.ai_engine)
         self.voice_page.refresh_mode_buttons()
         InfoBar.error("RVC 模型加载失败", err, parent=self, duration=6000)
 

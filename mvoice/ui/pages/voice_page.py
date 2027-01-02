@@ -317,13 +317,13 @@ class VoicePage(ScrollArea):
         r_lay.addLayout(sw_row2)
 
         self.gate_slider = _LabeledSlider(
-            "噪声门限 (过滤风扇/底噪，越大越严格)", -65.0, -20.0, 1.0, config.dsp.noise_gate_db, " dB"
+            "噪声门限 (过滤风扇/底噪，越大越严格)", -70.0, -20.0, 1.0, config.dsp.noise_gate_db, " dB"
         )
         self.gate_slider.valueChangedFloat.connect(self._set_noise_gate)
         r_lay.addWidget(self.gate_slider)
 
         self.vad_slider = _LabeledSlider(
-            "VAD 触发灵敏度 (越小越灵敏、越不吞字)", 0.10, 0.80, 0.02, config.dsp.vad_threshold
+            "VAD 触发灵敏度 (越小越灵敏、越不吞字)", 0.06, 0.80, 0.02, config.dsp.vad_threshold
         )
         self.vad_slider.valueChangedFloat.connect(self._set_vad_threshold)
         r_lay.addWidget(self.vad_slider)

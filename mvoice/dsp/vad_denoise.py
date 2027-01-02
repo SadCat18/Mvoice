@@ -270,9 +270,9 @@ class RnnoiseSpeechDenoiser:
 
 
 class SpeechOnlyLeveler:
-    """Gentle speech-gated dynamic leveler (lifts soft/mumbled words without ever boosting noise)."""
+    """Gentle speech-gated dynamic leveler (lifts soft/far-mic words without ever boosting noise)."""
 
-    def __init__(self, target_rms: float = 0.11, max_gain: float = 2.0, min_gain: float = 0.55) -> None:
+    def __init__(self, target_rms: float = 0.11, max_gain: float = 2.5, min_gain: float = 0.55) -> None:
         self.target_rms = target_rms
         self.max_gain = max_gain
         self.min_gain = min_gain
@@ -287,10 +287,10 @@ class SpeechOnlyLeveler:
         start_g = self._gain
         if is_confident_speech:
             rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)) + 1e-10))
-            if rms > 0.004:
+            if rms > 0.0015:
                 desired = float(np.clip(self.target_rms / rms, self.min_gain, self.max_gain))
-                # Faster attenuation on loud peaks, gentle rise on soft speech
-                alpha = 0.30 if desired < start_g else 0.10
+                # Faster attenuation on loud peaks, responsive lift on quiet speech
+                alpha = 0.32 if desired < start_g else 0.16
                 end_g = start_g + alpha * (desired - start_g)
             else:
                 end_g = start_g
@@ -339,9 +339,9 @@ class PreDspProcessor:
         self._vad_loaded = False
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._hangover_samples_left = 0
-        self._hangover_ms = 420
+        self._hangover_ms = 340
         self._last_speech_state = False
-        self._noise_floor_db: float = -58.0
+        self._noise_floor_db: float = -68.0
 
     def warm_up(self) -> None:
         """Pre-load Silero VAD and GTCRN/RNNoise (pure CPU, zero PyTorch) before opening audio streams."""
@@ -361,7 +361,7 @@ class PreDspProcessor:
         self._vad_ctx.fill(0.0)
         self._hangover_samples_left = 0
         self._last_speech_state = False
-        self._noise_floor_db = -58.0
+        self._noise_floor_db = -68.0
 
     def _ensure_hpf(self, cutoff_hz: float) -> None:
         cutoff_hz = float(np.clip(cutoff_hz, 0.0, 300.0))
@@ -483,30 +483,30 @@ class PreDspProcessor:
         # 3. Dual-Threshold Hysteresis Silero VAD + Adaptive Room Noise Floor (anti-swallow & anti-dropout)
         if dsp_cfg.vad_enabled:
             prob = self._eval_vad_prob(x)
-            # Update ambient noise floor ONLY during quiet non-speech frames
-            if prob < 0.12 and level_db < -28.0:
+            # Update ambient noise floor ONLY during truly quiet non-speech frames (never lock out quiet speech!)
+            if prob < 0.08 and level_db < -38.0:
                 if level_db < self._noise_floor_db:
-                    self._noise_floor_db = 0.80 * self._noise_floor_db + 0.20 * level_db
+                    self._noise_floor_db = 0.78 * self._noise_floor_db + 0.22 * level_db
                 else:
-                    self._noise_floor_db = 0.985 * self._noise_floor_db + 0.015 * level_db
-                self._noise_floor_db = float(np.clip(self._noise_floor_db, -75.0, -34.0))
+                    self._noise_floor_db = 0.99 * self._noise_floor_db + 0.01 * level_db
+                self._noise_floor_db = float(np.clip(self._noise_floor_db, -80.0, -40.0))
 
             snr_db = level_db - self._noise_floor_db
-            open_th = float(np.clip(dsp_cfg.vad_threshold, 0.08, 0.85))
-            hold_th = max(0.06, open_th * 0.40)
+            open_th = float(np.clip(dsp_cfg.vad_threshold, 0.05, 0.85))
+            hold_th = max(0.05, open_th * 0.40)
 
             if self._last_speech_state:
                 # Hysteresis keep-open: tolerant of soft/mumbled words, breathy vowels & trailing syllables
                 detected = (
                     (above_gate and prob >= hold_th)
-                    or (level_db >= dsp_cfg.noise_gate_db - 4.0 and snr_db >= 5.5)
+                    or (level_db >= dsp_cfg.noise_gate_db - 6.0 and snr_db >= 5.0)
                 )
             else:
                 # Sensitive onset: catches normal speech, quiet whispers, and clear consonants above room floor
                 detected = above_gate and (
                     (prob >= open_th)
-                    or (prob >= 0.08 and snr_db >= 10.0)
-                    or (snr_db >= 16.0 and level_db >= dsp_cfg.noise_gate_db + 6.0)
+                    or (prob >= 0.07 and snr_db >= 8.0)
+                    or (snr_db >= 14.0 and level_db >= dsp_cfg.noise_gate_db + 5.0)
                 )
 
             if detected:
@@ -517,7 +517,7 @@ class PreDspProcessor:
                 vad_active = True
             else:
                 vad_active = False
-            confident_speech = detected and (prob >= max(0.18, open_th * 0.8) or snr_db >= 11.0)
+            confident_speech = detected and (prob >= max(0.12, open_th * 0.7) or snr_db >= 9.0)
         else:
             prob = 1.0 if above_gate else 0.0
             vad_active = above_gate

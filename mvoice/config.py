@@ -35,7 +35,7 @@ class AudioSettings:
     block_ms: int = 80
     crossfade_ms: int = 20
     extra_context_ms: int = 1500
-    input_gain_db: float = 8.0
+    input_gain_db: float = 12.0
     output_gain_db: float = 0.0
     monitor_gain_db: float = 0.0
     auto_switch_default_mic: bool = True
@@ -47,10 +47,10 @@ class AudioSettings:
 class DspSettings:
     denoise_enabled: bool = True
     ai_denoise_enabled: bool = False
-    denoise_strength: float = 0.80
+    denoise_strength: float = 0.75
     vad_enabled: bool = True
-    vad_threshold: float = 0.22
-    noise_gate_db: float = -52.0
+    vad_threshold: float = 0.16
+    noise_gate_db: float = -58.0
     highpass_hz: float = 85.0
     speech_leveler_enabled: bool = True
     vocal_clarity_enabled: bool = True
@@ -72,7 +72,7 @@ class AiSettings:
     active_index_path: str = ""
     f0_method_realtime: str = "rmvpe"
     f0_method_offline: str = "rmvpe"
-    index_rate: float = 0.30
+    index_rate: float = 0.20
     protect: float = 0.33
     rms_mix_rate: float = 0.25
     fp16: bool = True
@@ -270,20 +270,20 @@ class AppConfig:
             if p.model_path and Path(p.model_path).exists()
         }
         starter_meta = {
-            "ai-yangyang": ("温柔少女 · 秧秧", 10.0, 0.40, "Ctrl+Alt+5"),
-            "ai-phrolova": ("清冷御姐 · 弗洛洛", 8.0, 0.40, "Ctrl+Alt+6"),
-            "ai-dafeiyu": ("元气萌妹 · 大肥鱼", 11.0, 0.35, "Ctrl+Alt+7"),
-            "ai-nanpiao": ("磁性男声 · 男漂", 0.0, 0.35, "Ctrl+Alt+8"),
-            "ai-shinchan": ("搞怪 · 蜡笔小新", 6.0, 0.40, "Ctrl+Alt+9"),
-            "ai-nahida": ("软萌二次元 · 纳西妲", 12.0, 0.40, "Ctrl+Alt+0"),
-            "ai-frieren": ("动漫 · 芙莉莲", 9.0, 0.30, ""),
-            "ai-lanyangyang": ("国漫 · 懒羊羊", 6.0, 0.40, ""),
-            "ai-dingzhen": ("爆梗 · 丁真", 0.0, 0.45, ""),
-            "ai-trump": ("懂王 · 特朗普", -2.0, 0.40, ""),
-            "ai-miku": ("歌姬 · 初音未来", 12.0, 0.35, ""),
-            "ai-manbo": ("鬼畜 · 曼波", 8.0, 0.40, ""),
-            "ai-yansang": ("写实 · 烟嗓男神", -2.0, 0.35, ""),
-            "ai-xuejie": ("写实 · 温柔学姐", 9.0, 0.35, ""),
+            "ai-yangyang": ("温柔少女 · 秧秧", 10.0, 0.22, "Ctrl+Alt+5"),
+            "ai-phrolova": ("清冷御姐 · 弗洛洛", 8.0, 0.22, "Ctrl+Alt+6"),
+            "ai-dafeiyu": ("元气萌妹 · 大肥鱼", 11.0, 0.20, "Ctrl+Alt+7"),
+            "ai-nanpiao": ("磁性男声 · 男漂", 0.0, 0.20, "Ctrl+Alt+8"),
+            "ai-shinchan": ("搞怪 · 蜡笔小新", 6.0, 0.22, "Ctrl+Alt+9"),
+            "ai-nahida": ("软萌二次元 · 纳西妲", 12.0, 0.22, "Ctrl+Alt+0"),
+            "ai-frieren": ("动漫 · 芙莉莲", 9.0, 0.20, ""),
+            "ai-lanyangyang": ("国漫 · 懒羊羊", 6.0, 0.22, ""),
+            "ai-dingzhen": ("爆梗 · 丁真", 0.0, 0.25, ""),
+            "ai-trump": ("懂王 · 特朗普", -2.0, 0.25, ""),
+            "ai-miku": ("歌姬 · 初音未来", 12.0, 0.20, ""),
+            "ai-manbo": ("鬼畜 · 曼波", 8.0, 0.22, ""),
+            "ai-yansang": ("写实 · 烟嗓男神", -2.0, 0.20, ""),
+            "ai-xuejie": ("写实 · 温柔学姐", 9.0, 0.20, ""),
         }
         discovered: list[VoicePreset] = []
         for pth in sorted(RVC_DIR.rglob("*.pth")):

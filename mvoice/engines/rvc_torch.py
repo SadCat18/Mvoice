@@ -567,7 +567,15 @@ class RvcTorchEngine(BaseVoiceEngine):
 
         # Center-align padding for Hubert 7-layer CNN (stride 320, kernel receptive field 400)
         pad_r = 320
-        wav_hub_t = F.pad(wav_16k_t, (80, pad_r), mode="reflect")
+        # Gently lift quiet speech RMS in FP32 before FP16 cast so ContentVec GroupNorm stays crisp without lifting pause hiss
+        hub_src = wav_16k_t
+        hub_rms = torch.sqrt(torch.mean(hub_src * hub_src) + 1e-10)
+        hub_scale = torch.where(
+            hub_rms > 0.006,
+            torch.clamp(0.12 / hub_rms, min=0.5, max=6.0),
+            torch.ones_like(hub_rms),
+        )
+        wav_hub_t = F.pad(hub_src * hub_scale, (80, pad_r), mode="reflect")
         feats_in = wav_hub_t.half() if self.is_half else wav_hub_t.float()
 
         # 2. ContentVec feature extraction over full 1.5s+ context (CUDA Graph accelerated in streaming)
