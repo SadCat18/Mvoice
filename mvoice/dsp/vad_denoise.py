@@ -137,16 +137,58 @@ class RnnoiseSpeechDenoiser:
         return out
 
 
+class SpeechOnlyLeveler:
+    """Gentle speech-gated dynamic leveler (lifts soft/mumbled words without ever boosting noise)."""
+
+    def __init__(self, target_rms: float = 0.11, max_gain: float = 2.0, min_gain: float = 0.55) -> None:
+        self.target_rms = target_rms
+        self.max_gain = max_gain
+        self.min_gain = min_gain
+        self._gain: float = 1.0
+
+    def reset(self) -> None:
+        self._gain = 1.0
+
+    def process(self, x: np.ndarray, is_confident_speech: bool, is_speech: bool) -> np.ndarray:
+        if x.size == 0:
+            return x.astype(np.float32, copy=False)
+        start_g = self._gain
+        if is_confident_speech:
+            rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)) + 1e-10))
+            if rms > 0.004:
+                desired = float(np.clip(self.target_rms / rms, self.min_gain, self.max_gain))
+                # Faster attenuation on loud peaks, gentle rise on soft speech
+                alpha = 0.30 if desired < start_g else 0.10
+                end_g = start_g + alpha * (desired - start_g)
+            else:
+                end_g = start_g
+        elif not is_speech:
+            # Gently relax toward unity during silence so background noise is never boosted
+            end_g = start_g + 0.08 * (1.0 - start_g)
+        else:
+            # Hold steady across hangover / brief pauses between syllables
+            end_g = start_g
+
+        self._gain = end_g
+        if abs(end_g - 1.0) < 1e-3 and abs(start_g - 1.0) < 1e-3:
+            return x.astype(np.float32, copy=False)
+        if abs(end_g - start_g) < 1e-4:
+            return np.clip(x * end_g, -0.98, 0.98).astype(np.float32)
+        ramp = np.linspace(start_g, end_g, x.size, dtype=np.float32)
+        return np.clip(x * ramp, -0.98, 0.98).astype(np.float32)
+
+
 @dataclass
 class PreDspResult:
     audio: np.ndarray
     vad_active: bool
     vad_prob: float
     input_db: float
+    raw_hpf_audio: np.ndarray | None = None
 
 
 class PreDspProcessor:
-    """Runs input gain, high-pass filter, calibrated Silero VAD + noise gate, and zero-artifact expander."""
+    """Runs input gain, high-pass filter, dual-threshold hysteresis VAD, speech leveler, and soft expander."""
 
     def __init__(self, sample_rate: int = 48000) -> None:
         self.sample_rate = sample_rate
@@ -154,6 +196,7 @@ class PreDspProcessor:
         self._sos: np.ndarray | None = None
         self._zi: np.ndarray | None = None
         self._denoiser = StreamingSpectralDenoiser(sample_rate=sample_rate)
+        self._leveler = SpeechOnlyLeveler()
         self._rnnoise = RnnoiseSpeechDenoiser(sample_rate=sample_rate)
 
         self._vad_sess = None
@@ -163,8 +206,9 @@ class PreDspProcessor:
         self._vad_loaded = False
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._hangover_samples_left = 0
-        self._hangover_ms = 220
+        self._hangover_ms = 420
         self._last_speech_state = False
+        self._noise_floor_db: float = -58.0
 
     def warm_up(self) -> None:
         """Pre-load Silero VAD and RNNoise (pure CPU, zero PyTorch) before opening audio streams."""
@@ -174,12 +218,14 @@ class PreDspProcessor:
     def reset(self) -> None:
         self._zi = None
         self._denoiser.reset()
+        self._leveler.reset()
         self._rnnoise.reset()
         self._vad_16k_buf = np.zeros(0, dtype=np.float32)
         self._vad_state.fill(0.0)
         self._vad_ctx.fill(0.0)
         self._hangover_samples_left = 0
         self._last_speech_state = False
+        self._noise_floor_db = -58.0
 
     def _ensure_hpf(self, cutoff_hz: float) -> None:
         cutoff_hz = float(np.clip(cutoff_hz, 0.0, 300.0))
@@ -290,13 +336,40 @@ class PreDspProcessor:
         if getattr(dsp_cfg, "ai_denoise_enabled", True):
             x = self._rnnoise.process(x)
 
+        # Save raw high-passed signal for zero-swallow onset pre-roll
+        raw_hpf = x.copy()
         level_db = rms_db(x)
         above_gate = level_db >= dsp_cfg.noise_gate_db
 
-        # 3. Calibrated Noise Gate + Silero VAD with smooth hangover
+        # 3. Dual-Threshold Hysteresis Silero VAD + Adaptive Room Noise Floor (anti-swallow & anti-dropout)
         if dsp_cfg.vad_enabled:
             prob = self._eval_vad_prob(x)
-            detected = above_gate and (prob >= dsp_cfg.vad_threshold)
+            # Update ambient noise floor ONLY during quiet non-speech frames
+            if prob < 0.12 and level_db < -28.0:
+                if level_db < self._noise_floor_db:
+                    self._noise_floor_db = 0.80 * self._noise_floor_db + 0.20 * level_db
+                else:
+                    self._noise_floor_db = 0.985 * self._noise_floor_db + 0.015 * level_db
+                self._noise_floor_db = float(np.clip(self._noise_floor_db, -75.0, -34.0))
+
+            snr_db = level_db - self._noise_floor_db
+            open_th = float(np.clip(dsp_cfg.vad_threshold, 0.08, 0.85))
+            hold_th = max(0.06, open_th * 0.40)
+
+            if self._last_speech_state:
+                # Hysteresis keep-open: tolerant of soft/mumbled words, breathy vowels & trailing syllables
+                detected = (
+                    (above_gate and prob >= hold_th)
+                    or (level_db >= dsp_cfg.noise_gate_db - 4.0 and snr_db >= 5.5)
+                )
+            else:
+                # Sensitive onset: catches normal speech, quiet whispers, and clear consonants above room floor
+                detected = above_gate and (
+                    (prob >= open_th)
+                    or (prob >= 0.08 and snr_db >= 10.0)
+                    or (snr_db >= 16.0 and level_db >= dsp_cfg.noise_gate_db + 6.0)
+                )
+
             if detected:
                 self._hangover_samples_left = int(self.sample_rate * self._hangover_ms / 1000)
                 vad_active = True
@@ -305,13 +378,19 @@ class PreDspProcessor:
                 vad_active = True
             else:
                 vad_active = False
+            confident_speech = detected and (prob >= max(0.18, open_th * 0.8) or snr_db >= 11.0)
         else:
             prob = 1.0 if above_gate else 0.0
             vad_active = above_gate
+            confident_speech = above_gate
 
         self._last_speech_state = vad_active
 
-        # 4. Zero-artifact soft noise gate/expander (attenuates non-speech cleanly)
+        # 4. Gentle speech-only dynamic leveler (keeps soft/mumbled syllables clear without pumping noise)
+        if getattr(dsp_cfg, "speech_leveler_enabled", True):
+            x = self._leveler.process(x, is_confident_speech=confident_speech, is_speech=vad_active)
+
+        # 5. Zero-artifact soft noise gate/expander (attenuates non-speech cleanly)
         if dsp_cfg.denoise_enabled and dsp_cfg.denoise_strength > 0.01:
             x = self._denoiser.process(x, strength=dsp_cfg.denoise_strength, is_speech=vad_active)
 
@@ -320,4 +399,5 @@ class PreDspProcessor:
             vad_active=vad_active,
             vad_prob=prob,
             input_db=level_db,
+            raw_hpf_audio=raw_hpf,
         )

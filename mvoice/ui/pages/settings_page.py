@@ -141,8 +141,8 @@ class SettingsPage(ScrollArea):
         r_lay.addWidget(BodyLabel("AI 延迟性能档位 (带 skip_head + 1.5s 长上下文)"), 4, 0)
         self.block_combo = ComboBox()
         for ms, label in (
-            (60, "极致竞技低延迟 (60 ms · ~100ms 真延迟)"),
-            (80, "旗舰推荐 (80 ms · 低延迟+高音质)"),
+            (60, "极致竞技低延迟 (60 ms · RMVPE CUDA 图 ~100ms)"),
+            (80, "旗舰推荐 (80 ms · 低延迟+超低占用)"),
             (100, "均衡流畅 (100 ms)"),
             (128, "稳定自然 (128 ms)"),
             (256, "核显兼容大缓冲 (256 ms · Intel DirectML)"),

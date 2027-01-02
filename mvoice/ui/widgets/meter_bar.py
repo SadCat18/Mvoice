@@ -160,7 +160,7 @@ class TelemetryHudCard(CardWidget):
             self.inf_pill.setText("AI 休眠")
             self.inf_pill.setStyleSheet(_pill_style("rgba(100,116,139,0.18)", "#94A3B8"))
 
-        if t.vram_total_mb > 0:
-            self.vram_pill.setText(f"显存 {t.vram_used_mb:.0f}/{t.vram_total_mb:.0f}MB")
+        if t.vram_total_mb > 0 and t.vram_used_mb > 1.0:
+            self.vram_pill.setText(f"本程序显存 {t.vram_used_mb:.0f}MB")
         else:
             self.vram_pill.setText("显存 0 MB (零负担)")

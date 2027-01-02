@@ -38,7 +38,9 @@ class DspEffectChain:
         )
         self._pitch_ctx = np.zeros(int(sample_rate * 0.14), dtype=np.float32)
 
-        # Shared post-processing chain (clean EQ, Reverb, Gain, Limiter — no noise-pumping compressor)
+        # Shared post-processing chain (clean EQ, subtle vocal clarity presence, Reverb, Gain, Limiter)
+        self._clarity_mud = PeakFilter(cutoff_frequency_hz=260.0, gain_db=0.0, q=1.1)
+        self._clarity_pres = HighShelfFilter(cutoff_frequency_hz=3200.0, gain_db=0.0)
         self._eq_low = LowShelfFilter(cutoff_frequency_hz=220.0, gain_db=0.0)
         self._eq_mid = PeakFilter(cutoff_frequency_hz=1200.0, gain_db=0.0, q=1.0)
         self._eq_high = HighShelfFilter(cutoff_frequency_hz=4500.0, gain_db=0.0)
@@ -46,7 +48,16 @@ class DspEffectChain:
         self._gain = Gain(gain_db=0.0)
         self._limiter = Limiter(threshold_db=-1.0, release_ms=60.0)
         self._post_board = Pedalboard(
-            [self._eq_low, self._eq_mid, self._eq_high, self._reverb, self._gain, self._limiter]
+            [
+                self._clarity_mud,
+                self._clarity_pres,
+                self._eq_low,
+                self._eq_mid,
+                self._eq_high,
+                self._reverb,
+                self._gain,
+                self._limiter,
+            ]
         )
 
     def reset(self) -> None:
@@ -117,6 +128,10 @@ class DspEffectChain:
         x = np.asarray(audio, dtype=np.float32).reshape(-1)
         if x.size == 0:
             return x
+
+        clarity_on = bool(getattr(cfg, "vocal_clarity_enabled", True))
+        self._clarity_mud.gain_db = -1.5 if clarity_on else 0.0
+        self._clarity_pres.gain_db = 2.2 if clarity_on else 0.0
 
         self._eq_low.gain_db = float(np.clip(cfg.eq_low_db, -12.0, 12.0))
         self._eq_mid.gain_db = float(np.clip(cfg.eq_mid_db, -12.0, 12.0))

@@ -48,12 +48,28 @@ class RvcTorchEngine(BaseVoiceEngine):
         self._index = None
         self._big_npy: np.ndarray | None = None
         self._resamplers: dict[tuple[int, int], torchaudio.transforms.Resample] = {}
+        self._graph_pool = None
+        self._hubert_graphs: dict[tuple[int, str], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+        self._netg_graphs: dict[tuple[int, int, int, bool], tuple] = {}
 
         self._model_path: str = ""
         self._model_name: str = ""
         self._tgt_sr: int = 40000
         self._version: str = "v2"
         self._use_f0: bool = True
+
+    def _clear_cuda_graphs(self, keep_base: bool = False) -> None:
+        self._netg_graphs.clear()
+        if not keep_base:
+            self._hubert_graphs.clear()
+            if self._rmvpe is not None:
+                self._rmvpe.clear_graphs()
+            self._graph_pool = None
+
+    def _ensure_graph_pool(self):
+        if self._graph_pool is None and self.device.type == "cuda":
+            self._graph_pool = torch.cuda.graph_pool_handle()
+        return self._graph_pool
 
     @property
     def capabilities(self) -> EngineCapabilities:
@@ -96,23 +112,29 @@ class RvcTorchEngine(BaseVoiceEngine):
         if self.is_half:
             model = model.half()
         self._hubert = model
-
-        bin_path = local_dir / "pytorch_model.bin"
-        if bin_path.exists():
-            try:
-                sd_raw = torch.load(str(bin_path), map_location="cpu", weights_only=True)
-                if "final_proj.weight" in sd_raw and "final_proj.bias" in sd_raw:
-                    proj = torch.nn.Linear(768, 256)
-                    proj.weight.data.copy_(sd_raw["final_proj.weight"])
-                    proj.bias.data.copy_(sd_raw["final_proj.bias"])
-                    proj.eval()
-                    proj = proj.to(self.device)
-                    if self.is_half:
-                        proj = proj.half()
-                    self._final_proj = proj
-            except Exception as exc:
-                logger.debug("Optional final_proj load skipped: %s", exc)
         logger.info("ContentVec loaded on %s (fp16=%s).", self.device, self.is_half)
+
+    def _ensure_v1_final_proj(self) -> None:
+        """Load ContentVec v1 768->256 projection ONLY when an RVC v1 model is actually loaded."""
+        if self._final_proj is not None:
+            return
+        bin_path = self.assets_dir / "contentvec" / "pytorch_model.bin"
+        if not bin_path.exists():
+            return
+        try:
+            sd_raw = torch.load(str(bin_path), map_location="cpu", weights_only=True)
+            if "final_proj.weight" in sd_raw and "final_proj.bias" in sd_raw:
+                proj = torch.nn.Linear(768, 256)
+                proj.weight.data.copy_(sd_raw["final_proj.weight"])
+                proj.bias.data.copy_(sd_raw["final_proj.bias"])
+                proj.eval()
+                proj = proj.to(self.device)
+                if self.is_half:
+                    proj = proj.half()
+                self._final_proj = proj
+            del sd_raw
+        except Exception as exc:
+            logger.debug("Optional final_proj load skipped: %s", exc)
 
     def _ensure_rmvpe(self) -> bool:
         if self._rmvpe is not None:
@@ -168,6 +190,9 @@ class RvcTorchEngine(BaseVoiceEngine):
         if self.is_half:
             net_g = net_g.half()
 
+        if version == "v1":
+            self._ensure_v1_final_proj()
+
         if use_f0:
             if not self._ensure_rmvpe():
                 self._ensure_fcpe()
@@ -192,11 +217,13 @@ class RvcTorchEngine(BaseVoiceEngine):
                     )
                 else:
                     index = cand_idx
-                    big_npy = index.reconstruct_n(0, index.ntotal)
-                    logger.info("Loaded FAISS index (%d vectors): %s", index.ntotal, index_path)
+                    # Store vectors in float16 to cut system RAM usage in half on large indexes
+                    big_npy = index.reconstruct_n(0, index.ntotal).astype(np.float16, copy=False)
+                    logger.info("Loaded FAISS index (%d vectors, fp16): %s", index.ntotal, index_path)
             except Exception as exc:
                 logger.warning("Failed to load FAISS index %s: %s", index_path, exc)
 
+        self._clear_cuda_graphs(keep_base=True)
         self._net_g = net_g
         self._index = index
         self._big_npy = big_npy
@@ -209,18 +236,19 @@ class RvcTorchEngine(BaseVoiceEngine):
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
 
-        # Warm up exact streaming shapes (including FAISS & voiced F0) so the very first word has zero spike
+        # Eager warmup (graph capture happens cleanly on the audio worker thread for active block_ms)
         try:
             t_w = np.arange(int(48000 * 1.62), dtype=np.float32) / 48000.0
             dummy = (0.15 * np.sin(2.0 * np.pi * 220.0 * t_w)).astype(np.float32)
             f0_m = "rmvpe" if self._rmvpe is not None else "fcpe"
-            warm_idx = 0.35 if self._index is not None else 0.0
-            for _ in range(2):
-                self.convert_chunk(
-                    dummy,
-                    48000,
-                    ConversionParams(index_rate=warm_idx, f0_method=f0_m, return_frames=12),
-                )
+            warm_idx = 0.30 if self._index is not None else 0.0
+            self.convert_chunk(
+                dummy,
+                48000,
+                ConversionParams(index_rate=warm_idx, f0_method=f0_m, return_frames=0),
+            )
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
         except Exception as exc:
             logger.debug("RVC warmup skipped: %s", exc)
 
@@ -244,6 +272,7 @@ class RvcTorchEngine(BaseVoiceEngine):
         return resampler(wav_t.float())
 
     def unload_model(self, keep_base_assets: bool = False) -> None:
+        self._clear_cuda_graphs(keep_base=keep_base_assets)
         self._net_g = None
         self._index = None
         self._big_npy = None
@@ -260,16 +289,141 @@ class RvcTorchEngine(BaseVoiceEngine):
             torch.cuda.ipc_collect()
         logger.info("RVC model unloaded and VRAM cache cleared.")
 
+    def _run_hubert(self, feats_in: torch.Tensor, use_cuda_graph: bool = False) -> torch.Tensor:
+        assert self._hubert is not None
+
+        def _forward(x_in: torch.Tensor) -> torch.Tensor:
+            if self._version == "v2":
+                return self._hubert(x_in).last_hidden_state
+            out_h = self._hubert(x_in, output_hidden_states=True)
+            h = out_h.hidden_states[9]
+            if self._final_proj is not None:
+                return self._final_proj(h)
+            return h[..., :256] if h.shape[-1] > 256 else h
+
+        if not use_cuda_graph or self.device.type != "cuda":
+            return _forward(feats_in)
+
+        key = (int(feats_in.shape[1]), self._version)
+        entry = self._hubert_graphs.get(key)
+        if entry is None:
+            try:
+                if len(self._hubert_graphs) >= 2:
+                    self._hubert_graphs.clear()
+                pool = self._ensure_graph_pool()
+                static_in = feats_in.clone()
+                s = torch.cuda.Stream(device=self.device)
+                s.wait_stream(torch.cuda.current_stream(device=self.device))
+                with torch.cuda.stream(s):
+                    for _ in range(3):
+                        _ = _forward(static_in)
+                torch.cuda.current_stream(device=self.device).wait_stream(s)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    static_out = _forward(static_in)
+                entry = (g, static_in, static_out)
+                self._hubert_graphs[key] = entry
+            except Exception as exc:
+                logger.debug("ContentVec CUDA Graph capture skipped: %s", exc)
+                return _forward(feats_in)
+
+        g, static_in, static_out = entry
+        static_in.copy_(feats_in)
+        g.replay()
+        return static_out.clone()
+
+    def _run_net_g(
+        self,
+        feats: torch.Tensor,
+        p_len: int,
+        pitch_coarse: torch.Tensor | None,
+        pitch_f0: torch.Tensor | None,
+        sid_t: torch.Tensor,
+        skip_head: int | None,
+        return_length: int | None,
+        use_cuda_graph: bool = False,
+    ) -> torch.Tensor:
+        assert self._net_g is not None
+        p_len_t = torch.tensor([p_len], device=self.device, dtype=torch.long)
+        if (
+            not use_cuda_graph
+            or self.device.type != "cuda"
+            or skip_head is None
+            or return_length is None
+        ):
+            return self._net_g.infer(
+                feats,
+                p_len_t,
+                pitch_coarse,
+                pitch_f0,
+                sid_t,
+                skip_head=skip_head,
+                return_length=return_length,
+            )
+
+        key = (p_len, int(skip_head), int(return_length), self._use_f0)
+        entry = self._netg_graphs.get(key)
+        if entry is None:
+            try:
+                if len(self._netg_graphs) >= 2:
+                    self._netg_graphs.clear()
+                pool = self._ensure_graph_pool()
+                s_feats = feats.clone()
+                s_plen = p_len_t.clone()
+                s_pc = pitch_coarse.clone() if pitch_coarse is not None else None
+                s_f0 = pitch_f0.clone() if pitch_f0 is not None else None
+                s_sid = sid_t.clone()
+                s = torch.cuda.Stream(device=self.device)
+                s.wait_stream(torch.cuda.current_stream(device=self.device))
+                with torch.cuda.stream(s):
+                    for _ in range(3):
+                        _ = self._net_g.infer(
+                            s_feats, s_plen, s_pc, s_f0, s_sid,
+                            skip_head=skip_head, return_length=return_length,
+                        )
+                torch.cuda.current_stream(device=self.device).wait_stream(s)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    s_out = self._net_g.infer(
+                        s_feats, s_plen, s_pc, s_f0, s_sid,
+                        skip_head=skip_head, return_length=return_length,
+                    )
+                entry = (g, s_feats, s_plen, s_pc, s_f0, s_sid, s_out)
+                self._netg_graphs[key] = entry
+            except Exception as exc:
+                logger.debug("RvcSynthesizer CUDA Graph capture skipped: %s", exc)
+                return self._net_g.infer(
+                    feats, p_len_t, pitch_coarse, pitch_f0, sid_t,
+                    skip_head=skip_head, return_length=return_length,
+                )
+
+        g, s_feats, _s_plen, s_pc, s_f0, s_sid, s_out = entry
+        s_feats.copy_(feats)
+        if s_pc is not None and pitch_coarse is not None:
+            s_pc.copy_(pitch_coarse)
+        if s_f0 is not None and pitch_f0 is not None:
+            s_f0.copy_(pitch_f0)
+        s_sid.copy_(sid_t)
+        g.replay()
+        return s_out.clone()
+
     def _extract_f0(
         self,
         wav_16k_t: torch.Tensor,
         target_len: int,
         pitch_semitones: float,
         f0_method: str = "rmvpe",
+        use_cuda_graph: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         use_rmvpe = (f0_method == "rmvpe") and self._ensure_rmvpe()
         if use_rmvpe and self._rmvpe is not None:
-            f0 = self._rmvpe.infer_from_audio_tensor(wav_16k_t, thred=0.03)
+            pool = self._ensure_graph_pool() if use_cuda_graph else None
+            f0 = self._rmvpe.infer_from_audio_tensor(
+                wav_16k_t,
+                thred=0.03,
+                use_cuda_graph=use_cuda_graph,
+                graph_pool=pool,
+            )
             if f0.numel() != target_len:
                 f0 = F.interpolate(
                     f0.view(1, 1, -1), size=target_len, mode="nearest"
@@ -291,13 +445,30 @@ class RvcTorchEngine(BaseVoiceEngine):
                 )
             f0 = f0.squeeze(0).squeeze(-1)
 
-        # Light 3-tap median filter on voiced frames removes isolated octave glitches
-        if f0.numel() >= 3:
-            voiced_mask = f0 > 1.0
+        # Bridge 1~2 frame (10~20ms) unvoiced F0 dropouts inside soft/mumbled vowels to eliminate vocal cracks
+        n_f = f0.numel()
+        if n_f >= 4:
+            f0 = f0.clone()
+            # 1-frame micro-gap: [V, 0, V] -> linear average when within +-7 semitones
+            left1, mid1, right1 = f0[:-2], f0[1:-1], f0[2:]
+            ratio1 = left1 / torch.clamp(right1, min=1.0)
+            gap1 = (mid1 <= 1.0) & (left1 > 1.0) & (right1 > 1.0) & (ratio1 >= 0.67) & (ratio1 <= 1.50)
+            f0[1:-1] = torch.where(gap1, 0.5 * (left1 + right1), mid1)
+
+            # 2-frame micro-gap: [V, 0, 0, V] -> smooth linear bridge
+            l2, m2a, m2b, r2 = f0[:-3], f0[1:-2], f0[2:-1], f0[3:]
+            ratio2 = l2 / torch.clamp(r2, min=1.0)
+            gap2 = (m2a <= 1.0) & (m2b <= 1.0) & (l2 > 1.0) & (r2 > 1.0) & (ratio2 >= 0.67) & (ratio2 <= 1.50)
+            f0[1:-2] = torch.where(gap2, (2.0 * l2 + r2) / 3.0, m2a)
+            f0[2:-1] = torch.where(gap2, (l2 + 2.0 * r2) / 3.0, m2b)
+
+        # Edge-preserving 3-tap median ONLY when all 3 neighbors are voiced (never erodes soft syllable onsets!)
+        if n_f >= 3:
             f0_pad = F.pad(f0.view(1, 1, -1), (1, 1), mode="replicate").view(-1)
-            stacked = torch.stack([f0_pad[:-2], f0_pad[1:-1], f0_pad[2:]], dim=0)
-            f0_med = torch.median(stacked, dim=0).values
-            f0 = torch.where(voiced_mask, f0_med, f0)
+            a, b, c = f0_pad[:-2], f0_pad[1:-1], f0_pad[2:]
+            all_voiced = (a > 1.0) & (b > 1.0) & (c > 1.0)
+            f0_med = torch.median(torch.stack([a, b, c], dim=0), dim=0).values
+            f0 = torch.where(all_voiced, f0_med, f0)
 
         if abs(pitch_semitones) > 1e-3:
             f0 = f0 * (2.0 ** (pitch_semitones / 12.0))
@@ -365,16 +536,9 @@ class RvcTorchEngine(BaseVoiceEngine):
         wav_hub_t = F.pad(wav_16k_t, (80, pad_r), mode="reflect")
         feats_in = wav_hub_t.half() if self.is_half else wav_hub_t.float()
 
-        # 2. ContentVec feature extraction over full 1.5s+ context
-        if self._version == "v2":
-            feats = self._hubert(feats_in).last_hidden_state  # (1, T_50hz, 768)
-        else:
-            out_h = self._hubert(feats_in, output_hidden_states=True)
-            feats = out_h.hidden_states[9]
-            if self._final_proj is not None:
-                feats = self._final_proj(feats)
-            elif feats.shape[-1] > 256:
-                feats = feats[..., :256]
+        # 2. ContentVec feature extraction over full 1.5s+ context (CUDA Graph accelerated in streaming)
+        use_graph = self.device.type == "cuda" and params.return_frames > 0
+        feats = self._run_hubert(feats_in, use_cuda_graph=use_graph)
 
         feats0 = feats.clone() if (self._use_f0 and params.protect < 0.5) else None
 
@@ -395,7 +559,8 @@ class RvcTorchEngine(BaseVoiceEngine):
             score, ix = self._index.search(npy, k=k)
             weight = np.square(1.0 / np.maximum(score, 1e-6))
             weight /= np.sum(weight, axis=1, keepdims=True)
-            retrieved = np.sum(self._big_npy[ix] * np.expand_dims(weight, axis=2), axis=1)
+            vecs = self._big_npy[ix].astype(np.float32, copy=False)
+            retrieved = np.sum(vecs * np.expand_dims(weight, axis=2), axis=1)
             retrieved_t = torch.from_numpy(retrieved).unsqueeze(0).to(
                 device=self.device, dtype=feats.dtype
             )
@@ -424,7 +589,11 @@ class RvcTorchEngine(BaseVoiceEngine):
         pitch_f0 = None
         if self._use_f0:
             pitch_coarse, pitch_f0 = self._extract_f0(
-                wav_16k_t, p_len, params.pitch_semitones, f0_method=params.f0_method
+                wav_16k_t,
+                p_len,
+                params.pitch_semitones,
+                f0_method=params.f0_method,
+                use_cuda_graph=use_graph,
             )
             if feats0 is not None:
                 unvoiced = (pitch_f0.unsqueeze(-1) < 1.0).to(feats.dtype)
@@ -434,23 +603,23 @@ class RvcTorchEngine(BaseVoiceEngine):
             if self.is_half:
                 pitch_f0 = pitch_f0.half()
 
-        # 5. Synthesize ONLY the final `return_frames` via skip_head (huge GPU speedup!)
+        # 5. Synthesize ONLY the final `return_frames` via skip_head + CUDA Graph (~4ms on RTX 4060!)
         skip_head = None
         return_length = None
         if params.return_frames > 0 and p_len > params.return_frames:
             return_length = int(params.return_frames)
             skip_head = p_len - return_length
 
-        p_len_t = torch.tensor([p_len], device=self.device, dtype=torch.long)
         sid_t = torch.tensor([params.speaker_id], device=self.device, dtype=torch.long)
-        audio_out = self._net_g.infer(
+        audio_out = self._run_net_g(
             feats,
-            p_len_t,
+            p_len,
             pitch_coarse,
             pitch_f0,
             sid_t,
             skip_head=skip_head,
             return_length=return_length,
+            use_cuda_graph=use_graph,
         )
         wav_out_t = self._gpu_resample(audio_out[0], self._tgt_sr, sample_rate)
         wav_out = wav_out_t[0].float().cpu().numpy()

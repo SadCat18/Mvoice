@@ -291,14 +291,33 @@ class VoicePage(ScrollArea):
         sw_row.addWidget(self.vad_sw)
         r_lay.addLayout(sw_row)
 
+        sw_row2 = QHBoxLayout()
+        sw_row2.setSpacing(8)
+        sw_row2.addWidget(BodyLabel("轻声防吞字均衡"))
+        self.leveler_sw = SwitchButton()
+        self.leveler_sw.setOnText("开")
+        self.leveler_sw.setOffText("关")
+        self.leveler_sw.setChecked(config.dsp.speech_leveler_enabled)
+        self.leveler_sw.checkedChanged.connect(self._set_speech_leveler)
+        sw_row2.addWidget(self.leveler_sw)
+        sw_row2.addStretch(1)
+        sw_row2.addWidget(BodyLabel("人声清晰度增强"))
+        self.clarity_sw = SwitchButton()
+        self.clarity_sw.setOnText("开")
+        self.clarity_sw.setOffText("关")
+        self.clarity_sw.setChecked(config.dsp.vocal_clarity_enabled)
+        self.clarity_sw.checkedChanged.connect(self._set_vocal_clarity)
+        sw_row2.addWidget(self.clarity_sw)
+        r_lay.addLayout(sw_row2)
+
         self.gate_slider = _LabeledSlider(
-            "噪声门限 (过滤风扇/底噪，越大越严格)", -60.0, -20.0, 1.0, config.dsp.noise_gate_db, " dB"
+            "噪声门限 (过滤风扇/底噪，越大越严格)", -65.0, -20.0, 1.0, config.dsp.noise_gate_db, " dB"
         )
         self.gate_slider.valueChangedFloat.connect(self._set_noise_gate)
         r_lay.addWidget(self.gate_slider)
 
         self.vad_slider = _LabeledSlider(
-            "VAD 触发灵敏度 (越小越灵敏)", 0.1, 0.9, 0.05, config.dsp.vad_threshold
+            "VAD 触发灵敏度 (越小越灵敏、越不吞字)", 0.10, 0.80, 0.02, config.dsp.vad_threshold
         )
         self.vad_slider.valueChangedFloat.connect(self._set_vad_threshold)
         r_lay.addWidget(self.vad_slider)
@@ -486,6 +505,14 @@ class VoicePage(ScrollArea):
 
     def _set_vad_enabled(self, v: bool) -> None:
         self.config.dsp.vad_enabled = v
+        self.configChanged.emit()
+
+    def _set_speech_leveler(self, v: bool) -> None:
+        self.config.dsp.speech_leveler_enabled = v
+        self.configChanged.emit()
+
+    def _set_vocal_clarity(self, v: bool) -> None:
+        self.config.dsp.vocal_clarity_enabled = v
         self.configChanged.emit()
 
     def _set_noise_gate(self, v: float) -> None:

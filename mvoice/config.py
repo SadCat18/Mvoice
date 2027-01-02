@@ -47,11 +47,13 @@ class AudioSettings:
 class DspSettings:
     denoise_enabled: bool = True
     ai_denoise_enabled: bool = False
-    denoise_strength: float = 0.85
+    denoise_strength: float = 0.80
     vad_enabled: bool = True
-    vad_threshold: float = 0.35
-    noise_gate_db: float = -48.0
-    highpass_hz: float = 90.0
+    vad_threshold: float = 0.22
+    noise_gate_db: float = -52.0
+    highpass_hz: float = 85.0
+    speech_leveler_enabled: bool = True
+    vocal_clarity_enabled: bool = True
     pitch_semitones: float = 0.0
     formant_shift: float = 0.0
     reverb_wet: float = 0.0
@@ -70,9 +72,9 @@ class AiSettings:
     active_index_path: str = ""
     f0_method_realtime: str = "rmvpe"
     f0_method_offline: str = "rmvpe"
-    index_rate: float = 0.35
+    index_rate: float = 0.30
     protect: float = 0.33
-    rms_mix_rate: float = 0.50
+    rms_mix_rate: float = 0.25
     fp16: bool = True
     unload_vram_on_dsp: bool = True
     directml_device_id: int = -1  # -1 = auto-select Intel iGPU if available, else 0

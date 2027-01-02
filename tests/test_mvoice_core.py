@@ -312,3 +312,68 @@ def test_osd_toast_and_directml_discovery() -> None:
     did, name = pick_intel_igpu_device_id(-1)
     assert isinstance(adapters, list)
     assert isinstance(did, int) and isinstance(name, str)
+
+
+def test_hysteresis_vad_and_speech_leveler() -> None:
+    sr = 48000
+    cfg = AppConfig()
+    pre = PreDspProcessor(sample_rate=sr)
+    pre.warm_up()
+
+    # 1. Quiet background noise alone must stay inactive and never get amplified
+    rng = np.random.default_rng(7)
+    noise = (rng.standard_normal(3840) * 0.001).astype(np.float32)  # ~-60 dBFS
+    for _ in range(4):
+        res_n = pre.process(noise, cfg.dsp, input_gain_db=0.0)
+    assert not res_n.vad_active
+    assert res_n.raw_hpf_audio is not None and res_n.raw_hpf_audio.shape == noise.shape
+
+    # 2. Loud onset followed by brief soft tail should stay continuous via hysteresis/hangover
+    t = np.arange(3840, dtype=np.float32) / sr
+    voiced = (0.18 * np.sin(2.0 * np.pi * 220.0 * t) + 0.09 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    res_v = pre.process(voiced, cfg.dsp, input_gain_db=0.0)
+    assert res_v.vad_active
+
+    soft_tail = (voiced * 0.15).astype(np.float32)  # -16 dB softer tail
+    res_tail = pre.process(soft_tail, cfg.dsp, input_gain_db=0.0)
+    assert res_tail.vad_active
+    assert np.isfinite(res_tail.audio).all()
+
+
+def test_rvc_netg_cuda_graph_no_dangling_tensors() -> None:
+    if not torch.cuda.is_available():
+        return
+    import gc
+    from mvoice.engines.rvc_torch import RvcTorchEngine
+
+    rvc_cfg = [
+        1025, 32, 192, 192, 768, 2, 6, 3, 0, "1",
+        [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+        [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+    ]
+    eng = RvcTorchEngine(fp16=True)
+    net = RvcSynthesizer(*rvc_cfg, version="v2", use_f0=True).eval().to(eng.device).half()
+    eng._net_g = net
+    eng._use_f0 = True
+
+    p_len, ret = 80, 12
+    skip = p_len - ret
+    feats = torch.randn(1, p_len, 768, device=eng.device, dtype=torch.float16)
+    pc = torch.randint(1, 200, (1, p_len), device=eng.device, dtype=torch.long)
+    pf0 = torch.full((1, p_len), 220.0, device=eng.device, dtype=torch.float16)
+    sid = torch.tensor([0], device=eng.device, dtype=torch.long)
+
+    # Capture graph, then churn GPU allocations + GC to detect any dangling graph inputs (e.g. s_plen)
+    _ = eng._run_net_g(feats, p_len, pc, pf0, sid, skip, ret, use_cuda_graph=True)
+    gc.collect()
+    junk = [torch.zeros(1, device=eng.device, dtype=torch.long) for _ in range(128)]
+    del junk
+
+    torch.manual_seed(42)
+    out_eager = eng._run_net_g(feats, p_len, pc, pf0, sid, skip, ret, use_cuda_graph=False)
+    torch.manual_seed(42)
+    out_graph = eng._run_net_g(feats, p_len, pc, pf0, sid, skip, ret, use_cuda_graph=True)
+    assert out_graph.shape == out_eager.shape
+    assert torch.isfinite(out_graph).all()
+    assert float((out_graph - out_eager).abs().max().item()) < 5e-3
+    eng.unload_model()

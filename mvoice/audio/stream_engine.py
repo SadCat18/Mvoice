@@ -166,6 +166,8 @@ class RealtimeAudioEngine:
         self._last_vram_poll = 0.0
         self._prev_ai_active = False
         self._warmed_key: tuple[int, int, str] = (0, 0, "")
+        self._prev_raw_chunk: np.ndarray | None = None
+        self._prev_vad_active: bool = False
 
     def set_error_callback(self, callback: Callable[[str], None]) -> None:
         self._on_error = callback
@@ -233,6 +235,8 @@ class RealtimeAudioEngine:
         self._ai_context_buf = np.zeros(self._sr * 3, dtype=np.float32)
         self._in_ready.clear()
         self._prev_ai_active = False
+        self._prev_raw_chunk = None
+        self._prev_vad_active = False
         self._in_ring.overruns = 0
         self._out_ring.underruns = 0
 
@@ -398,8 +402,9 @@ class RealtimeAudioEngine:
             return 0.0, 0.0
         try:
             if torch.cuda.is_available():
-                free_b, total_b = torch.cuda.mem_get_info()
-                used_mb = (total_b - free_b) / (1024 * 1024)
+                _, total_b = torch.cuda.mem_get_info()
+                # Report Mvoice's actual PyTorch CUDA VRAM footprint rather than whole-PC VRAM
+                used_mb = torch.cuda.memory_reserved() / (1024 * 1024)
                 total_mb = total_b / (1024 * 1024)
                 return used_mb, total_mb
         except Exception:
@@ -465,14 +470,25 @@ class RealtimeAudioEngine:
                 duck_level=cfg.audio.soundboard_ducking_level,
             )
 
-            # Keep smooth continuous 1.5s+ history (gently attenuated during silence, no harsh clicks)
-            ctx_chunk = pre.audio if pre.vad_active else (pre.audio * 0.02)
+            # Keep smooth continuous 1.5s+ history + onset pre-roll backfill so initial consonants are NEVER swallowed!
+            ctx_chunk = pre.audio if pre.vad_active else (pre.audio * 0.015)
             n = ctx_chunk.size
             if n < self._ai_context_buf.size:
                 self._ai_context_buf[:-n] = self._ai_context_buf[n:]
+                # On silence -> speech transition, restore the immediately preceding raw block into context
+                if (
+                    pre.vad_active
+                    and not self._prev_vad_active
+                    and self._prev_raw_chunk is not None
+                    and self._prev_raw_chunk.size == n
+                    and self._ai_context_buf.size >= 2 * n
+                ):
+                    self._ai_context_buf[-2 * n : -n] = self._prev_raw_chunk
                 self._ai_context_buf[-n:] = ctx_chunk
             else:
                 self._ai_context_buf[:] = ctx_chunk[-self._ai_context_buf.size :]
+            self._prev_raw_chunk = pre.raw_hpf_audio if pre.raw_hpf_audio is not None else pre.audio
+            self._prev_vad_active = pre.vad_active
 
             infer_ms = 0.0
             did_ai_infer = False
