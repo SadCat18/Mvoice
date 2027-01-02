@@ -375,6 +375,7 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
             try:
                 import faiss
 
+                faiss.omp_set_num_threads(2)
                 raw = Path(index_path).read_bytes()
                 cand = faiss.deserialize_index(np.frombuffer(raw, dtype=np.uint8))
                 if int(cand.d) == expected_dim:
@@ -422,7 +423,7 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
                 audio_t,
                 sr=16000,
                 decoder_mode="local_argmax",
-                threshold=0.006,
+                threshold=0.045,
                 f0_min=50.0,
                 f0_max=1100.0,
                 interp_uv=False,
@@ -472,15 +473,18 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
         feats = self._cv_sess.run(None, {"audio": wav_16k[None, :]})[0].astype(np.float32)
         feats0 = feats.copy() if (self._use_f0 and params.protect < 0.5) else None
 
-        # 2. Optional FAISS index retrieval
+        # 2. Optional tail-only FAISS index retrieval
         if self._index is not None and self._big_npy is not None and params.index_rate > 0.01:
-            npy = feats[0]
+            t50 = feats.shape[1]
+            start_50 = t50 - min(t50, (params.return_frames // 2) + 12) if params.return_frames > 0 else 0
+            npy = feats[0, start_50:]
             k = min(8, int(self._index.ntotal))
             score, ix = self._index.search(npy, k=k)
             w = np.square(1.0 / np.maximum(score, 1e-6))
             w /= np.sum(w, axis=1, keepdims=True)
             retrieved = np.sum(self._big_npy[ix] * np.expand_dims(w, axis=2), axis=1)
-            feats = retrieved[None, :] * params.index_rate + feats * (1.0 - params.index_rate)
+            blended = retrieved[None, :] * params.index_rate + feats[:, start_50:] * (1.0 - params.index_rate)
+            feats = blended if start_50 == 0 else np.concatenate([feats[:, :start_50], blended], axis=1)
 
         # 3. 2x nearest upsample (50Hz -> 100Hz)
         feats = np.repeat(feats, 2, axis=1)

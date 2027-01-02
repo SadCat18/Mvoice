@@ -32,10 +32,10 @@ class AudioSettings:
     monitor_device_name: str = ""
     monitor_enabled: bool = False
     sample_rate: int = 48000
-    block_ms: int = 128
-    crossfade_ms: int = 25
-    extra_context_ms: int = 260
-    input_gain_db: float = 10.0
+    block_ms: int = 80
+    crossfade_ms: int = 20
+    extra_context_ms: int = 1500
+    input_gain_db: float = 8.0
     output_gain_db: float = 0.0
     monitor_gain_db: float = 0.0
     auto_switch_default_mic: bool = True
@@ -46,11 +46,11 @@ class AudioSettings:
 @dataclass
 class DspSettings:
     denoise_enabled: bool = True
-    ai_denoise_enabled: bool = True
+    ai_denoise_enabled: bool = False
     denoise_strength: float = 0.85
     vad_enabled: bool = True
-    vad_threshold: float = 0.30
-    noise_gate_db: float = -50.0
+    vad_threshold: float = 0.35
+    noise_gate_db: float = -48.0
     highpass_hz: float = 90.0
     pitch_semitones: float = 0.0
     formant_shift: float = 0.0
@@ -68,7 +68,7 @@ class AiSettings:
     mode: str = "dsp"  # "ai" | "dsp" | "bypass"
     active_model_path: str = ""
     active_index_path: str = ""
-    f0_method_realtime: str = "fcpe"
+    f0_method_realtime: str = "rmvpe"
     f0_method_offline: str = "rmvpe"
     index_rate: float = 0.35
     protect: float = 0.33

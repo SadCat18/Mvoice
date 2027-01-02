@@ -33,7 +33,7 @@ from mvoice.audio.devices import (
 )
 from mvoice.config import AppConfig
 from mvoice.engines.rvc_onnx import list_directml_adapters
-from scripts.download_assets import download_contentvec, is_contentvec_ready
+from scripts.download_assets import download_contentvec, is_contentvec_ready, is_rmvpe_ready
 
 
 class _AssetDownloadWorker(QThread):
@@ -138,18 +138,25 @@ class SettingsPage(ScrollArea):
         self.mon_combo = ComboBox()
         r_lay.addWidget(self.mon_combo, 3, 1)
 
-        r_lay.addWidget(BodyLabel("AI 延迟性能档位 (RTX 4060 推荐 96~128ms)"), 4, 0)
+        r_lay.addWidget(BodyLabel("AI 延迟性能档位 (带 skip_head + 1.5s 长上下文)"), 4, 0)
         self.block_combo = ComboBox()
         for ms, label in (
-            (96, "极速低延迟 (96 ms · 4060 竞技推荐)"),
-            (128, "均衡流畅 (128 ms · 日常推荐)"),
-            (160, "稳定自然 (160 ms)"),
-            (192, "高音质稳态 (192 ms)"),
+            (60, "极致竞技低延迟 (60 ms · ~100ms 真延迟)"),
+            (80, "旗舰推荐 (80 ms · 低延迟+高音质)"),
+            (100, "均衡流畅 (100 ms)"),
+            (128, "稳定自然 (128 ms)"),
             (256, "核显兼容大缓冲 (256 ms · Intel DirectML)"),
         ):
             self.block_combo.addItem(label, userData=ms)
         self._select_combo_data(self.block_combo, config.audio.block_ms)
         r_lay.addWidget(self.block_combo, 4, 1)
+
+        r_lay.addWidget(BodyLabel("实时音高提取算法 (RMVPE 音质最佳，FCPE 最轻)"), 5, 0)
+        self.f0_combo = ComboBox()
+        self.f0_combo.addItem("RMVPE (官方旗舰 · 抗噪最自然)", userData="rmvpe")
+        self.f0_combo.addItem("FCPE (极速轻量)", userData="fcpe")
+        self._select_combo_data(self.f0_combo, config.ai.f0_method_realtime)
+        r_lay.addWidget(self.f0_combo, 5, 1)
 
         unload_row = QHBoxLayout()
         unload_row.addWidget(BodyLabel("切「纯 DSP 模式」时自动卸载 AI 释放显存 (推荐 3A 游戏开启)"))
@@ -159,7 +166,7 @@ class SettingsPage(ScrollArea):
         self.unload_dsp_sw.setOffText("关")
         self.unload_dsp_sw.setChecked(config.ai.unload_vram_on_dsp)
         unload_row.addWidget(self.unload_dsp_sw)
-        r_lay.addLayout(unload_row, 5, 0, 1, 2)
+        r_lay.addLayout(unload_row, 6, 0, 1, 2)
 
         auto_mic_row = QHBoxLayout()
         auto_mic_row.addWidget(BodyLabel("自动托管系统默认麦克风 (启动切虚拟麦，停止/退出自动还原真麦)"))
@@ -170,7 +177,7 @@ class SettingsPage(ScrollArea):
         self.auto_mic_sw.setChecked(config.audio.auto_switch_default_mic)
         self.auto_mic_sw.checkedChanged.connect(lambda _: self._apply_audio_settings(silent=True))
         auto_mic_row.addWidget(self.auto_mic_sw)
-        r_lay.addLayout(auto_mic_row, 6, 0, 1, 2)
+        r_lay.addLayout(auto_mic_row, 7, 0, 1, 2)
 
         osd_row = QHBoxLayout()
         osd_row.addWidget(BodyLabel("游戏内悬浮提示 (按快捷键切音色/开关变声时角落闪现提示，不抢焦点)"))
@@ -181,26 +188,26 @@ class SettingsPage(ScrollArea):
         self.osd_sw.setChecked(config.osd_enabled)
         self.osd_sw.checkedChanged.connect(self._on_osd_toggled)
         osd_row.addWidget(self.osd_sw)
-        r_lay.addLayout(osd_row, 7, 0, 1, 2)
+        r_lay.addLayout(osd_row, 8, 0, 1, 2)
 
-        r_lay.addWidget(BodyLabel("AI 推理引擎 (RTX 4060 独显 vs Intel 核显 0 独显占用)"), 8, 0)
+        r_lay.addWidget(BodyLabel("AI 推理引擎 (RTX 4060 独显 vs Intel 核显 0 独显占用)"), 9, 0)
         self.engine_combo = ComboBox()
         self.engine_combo.addItem("PyTorch CUDA FP16 (RTX 4060 · 最低延迟)", userData="rvc_torch")
         self.engine_combo.addItem("ONNX DirectML (Intel 核显分流 · 3A 零独显显存)", userData="rvc_onnx")
         self._select_combo_data(self.engine_combo, config.ai.engine)
-        r_lay.addWidget(self.engine_combo, 8, 1)
+        r_lay.addWidget(self.engine_combo, 9, 1)
 
-        r_lay.addWidget(BodyLabel("DirectML 核显分流目标显卡"), 9, 0)
+        r_lay.addWidget(BodyLabel("DirectML 核显分流目标显卡"), 10, 0)
         self.dml_combo = ComboBox()
         self.dml_combo.addItem("自动优先选择 Intel 核显 (推荐)", userData=-1)
         for did, dname in list_directml_adapters():
             self.dml_combo.addItem(f"GPU #{did}: {dname}", userData=did)
         self._select_combo_data(self.dml_combo, config.ai.directml_device_id)
-        r_lay.addWidget(self.dml_combo, 9, 1)
+        r_lay.addWidget(self.dml_combo, 10, 1)
 
         apply_audio_btn = PrimaryPushButton(FluentIcon.ACCEPT, "应用音频与推理引擎设置")
         apply_audio_btn.clicked.connect(self._apply_audio_settings)
-        r_lay.addWidget(apply_audio_btn, 10, 0)
+        r_lay.addWidget(apply_audio_btn, 11, 0)
         root.addWidget(route_card)
 
         # 3. AI Base Assets Card
@@ -209,7 +216,7 @@ class SettingsPage(ScrollArea):
         as_lay.setContentsMargins(18, 16, 18, 16)
         as_lay.setSpacing(10)
         as_hdr = QHBoxLayout()
-        as_hdr.addWidget(StrongBodyLabel("AI 基础模型权重 (ContentVec + FCPE)"))
+        as_hdr.addWidget(StrongBodyLabel("AI 基础模型权重 (ContentVec + RMVPE)"))
         as_hdr.addStretch(1)
         self.asset_status_lbl = CaptionLabel("")
         as_hdr.addWidget(self.asset_status_lbl)
@@ -387,10 +394,13 @@ class SettingsPage(ScrollArea):
         self.config.audio.output_device_name = next((d.name for d in self._outputs if d.id == out_id), "")
         self.config.audio.monitor_device_id = mon_id
         self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
-        self.config.audio.block_ms = int(self.block_combo.currentData() or 128)
-        self.config.audio.crossfade_ms = 22 if self.config.audio.block_ms <= 96 else 25
-        self.config.audio.extra_context_ms = 220 if self.config.audio.block_ms <= 96 else 260
+        self.config.audio.block_ms = int(self.block_combo.currentData() or 80)
+        self.config.audio.crossfade_ms = (
+            15 if self.config.audio.block_ms <= 60 else (20 if self.config.audio.block_ms <= 100 else 25)
+        )
+        self.config.audio.extra_context_ms = 1500
         self.config.audio.auto_switch_default_mic = self.auto_mic_sw.isChecked()
+        self.config.ai.f0_method_realtime = str(self.f0_combo.currentData() or "rmvpe")
         self.config.ai.unload_vram_on_dsp = self.unload_dsp_sw.isChecked()
         self.config.ai.engine = str(self.engine_combo.currentData() or "rvc_torch")
         self.config.ai.directml_device_id = int(
@@ -405,13 +415,19 @@ class SettingsPage(ScrollArea):
             InfoBar.success("设置已生效", "音频路由与推理引擎参数已保存。", parent=self, duration=2500)
 
     def refresh_asset_status(self) -> None:
-        ready = is_contentvec_ready()
-        if ready:
-            self.asset_status_lbl.setText("✅ ContentVec 已就绪 | FCPE 内置就绪")
-            self.dl_asset_btn.setText("重新校验 ContentVec 权重")
+        cv_ok = is_contentvec_ready()
+        rm_ok = is_rmvpe_ready()
+        if cv_ok and rm_ok:
+            self.asset_status_lbl.setText("✅ ContentVec 已就绪 | ✅ RMVPE 已就绪")
+            self.dl_asset_btn.setText("重新校验基础权重")
         else:
-            self.asset_status_lbl.setText("❌ 尚未下载 ContentVec（导入 RVC 模型前需下载一次）")
-            self.dl_asset_btn.setText("一键下载 ContentVec (~360MB)")
+            missing = []
+            if not cv_ok:
+                missing.append("ContentVec")
+            if not rm_ok:
+                missing.append("RMVPE")
+            self.asset_status_lbl.setText(f"❌ 待下载: {', '.join(missing)}")
+            self.dl_asset_btn.setText("一键下载 ContentVec + RMVPE")
 
     def _start_download_assets(self) -> None:
         mirror = self.mirror_edit.text().strip() or "https://hf-mirror.com"

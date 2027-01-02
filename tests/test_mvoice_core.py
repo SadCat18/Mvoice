@@ -135,6 +135,53 @@ def test_rvc_v2_synthesizer_cuda_fp16() -> None:
     assert torch.isfinite(out).all()
 
 
+def test_rvc_synthesizer_skip_head() -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    is_half = device.type == "cuda"
+    rvc_cfg = [
+        1025, 32, 192, 192, 768, 2, 6, 3, 0, "1",
+        [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+        [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+    ]
+    net = RvcSynthesizer(*rvc_cfg, version="v2", use_f0=True).eval().to(device)
+    if is_half:
+        net = net.half()
+
+    total_frames = 80
+    ret_frames = 12
+    skip_head = total_frames - ret_frames
+    dtype = torch.float16 if is_half else torch.float32
+    phone = torch.randn(1, total_frames, 768, device=device, dtype=dtype)
+    p_len = torch.tensor([total_frames], device=device, dtype=torch.long)
+    pitch = torch.randint(1, 200, (1, total_frames), device=device, dtype=torch.long)
+    nsff0 = torch.full((1, total_frames), 220.0, device=device, dtype=dtype)
+    sid = torch.tensor([0], device=device, dtype=torch.long)
+
+    out = net.infer(phone, p_len, pitch, nsff0, sid, skip_head=skip_head, return_length=ret_frames)
+    assert out.shape == (1, 1, ret_frames * 400)
+    assert torch.isfinite(out).all()
+
+
+def test_rmvpe_pitch_accuracy() -> None:
+    from mvoice.config import ASSETS_DIR
+    from mvoice.engines.rmvpe import RMVPE
+
+    rmvpe_pt = ASSETS_DIR / "rmvpe.pt"
+    if not rmvpe_pt.exists():
+        return
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rmvpe = RMVPE(rmvpe_pt, is_half=(device.type == "cuda"), device=device)
+
+    sr = 16000
+    t = np.arange(int(sr * 0.5), dtype=np.float32) / sr
+    sine = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    f0 = rmvpe.infer_from_audio_tensor(torch.from_numpy(sine).to(device))
+    mid = f0[10:-10].cpu().numpy()
+    voiced = mid[mid > 1.0]
+    assert voiced.size > 10
+    assert abs(float(np.median(voiced)) - 220.0) < 4.0
+
+
 def test_hotkey_parser() -> None:
     parsed = parse_hotkey("Ctrl+Alt+V")
     assert parsed is not None

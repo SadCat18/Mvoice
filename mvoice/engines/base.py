@@ -13,9 +13,10 @@ class ConversionParams:
     pitch_semitones: float = 0.0
     index_rate: float = 0.35
     protect: float = 0.33
-    rms_mix_rate: float = 0.25
-    f0_method: str = "fcpe"  # "fcpe" | "rmvpe"
+    rms_mix_rate: float = 0.50
+    f0_method: str = "rmvpe"  # "rmvpe" | "fcpe"
     speaker_id: int = 0
+    return_frames: int = 0  # 0 = full window; >0 = decode only final `return_frames` (10ms/frame) via skip_head
 
 
 @dataclass(frozen=True)

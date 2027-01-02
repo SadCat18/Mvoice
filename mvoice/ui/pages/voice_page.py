@@ -134,7 +134,7 @@ class VoicePage(ScrollArea):
         title_box.setSpacing(2)
         title_box.addWidget(TitleLabel("实时变声控制台"))
         title_box.addWidget(
-            CaptionLabel("RVC v2 CUDA FP16 实时音色 + 40ms 零显存纯 DSP 兜底 + 纯 ONNX Silero VAD")
+            CaptionLabel("RVC v2 旗舰引擎 (RMVPE + 1.5s 长上下文 + skip_head) · 纯 DSP 零显存兜底")
         )
         hdr.addLayout(title_box)
         hdr.addStretch(1)

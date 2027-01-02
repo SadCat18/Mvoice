@@ -883,11 +883,33 @@ class RvcSynthesizer(nn.Module):
         pitch: torch.Tensor | None,
         nsff0: torch.Tensor | None,
         sid: torch.Tensor,
+        skip_head: int | None = None,
+        return_length: int | None = None,
     ) -> torch.Tensor:
         g = self.emb_g(sid).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
-        z = self.flow(z_p, x_mask, g=g, reverse=True)
+
+        # Official RVC real-time optimization: slice before Flow (with 16-frame margin) & before HiFiGAN Dec
+        if (
+            skip_head is not None
+            and return_length is not None
+            and skip_head > 0
+            and skip_head + return_length <= z_p.shape[2]
+        ):
+            flow_margin = min(16, skip_head)
+            flow_start = skip_head - flow_margin
+            flow_end = skip_head + return_length
+            z_p_sub = z_p[:, :, flow_start:flow_end]
+            mask_sub = x_mask[:, :, flow_start:flow_end]
+            z = self.flow(z_p_sub, mask_sub, g=g, reverse=True)
+            z = z[:, :, flow_margin:]
+            x_mask = mask_sub[:, :, flow_margin:]
+            if nsff0 is not None:
+                nsff0 = nsff0[:, skip_head:flow_end]
+        else:
+            z = self.flow(z_p, x_mask, g=g, reverse=True)
+
         if self.use_f0:
             assert nsff0 is not None
             o = self.dec(z * x_mask, nsff0, g=g)

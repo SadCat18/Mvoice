@@ -17,6 +17,8 @@ CONTENTVEC_FILES = (
     "config.json",
     "pytorch_model.bin",
 )
+RMVPE_REPO = "lj1995/VoiceConversionWebUI"
+RMVPE_FILE = "rmvpe.pt"
 
 
 def is_contentvec_ready(assets_dir: Path = ASSETS_DIR) -> bool:
@@ -24,6 +26,11 @@ def is_contentvec_ready(assets_dir: Path = ASSETS_DIR) -> bool:
     return (target / "config.json").exists() and (
         (target / "pytorch_model.bin").exists() or (target / "model.safetensors").exists()
     )
+
+
+def is_rmvpe_ready(assets_dir: Path = ASSETS_DIR) -> bool:
+    p = Path(assets_dir) / RMVPE_FILE
+    return p.exists() and p.stat().st_size > 10_000_000
 
 
 def _download_file(
@@ -74,6 +81,13 @@ def download_contentvec(
             continue
         url = f"{base}/{CONTENTVEC_REPO}/resolve/main/{fname}"
         _download_file(url, dest, progress_cb=progress_cb, label=f"ContentVec/{fname}")
+
+    rmvpe_dest = Path(assets_dir) / RMVPE_FILE
+    if not (rmvpe_dest.exists() and rmvpe_dest.stat().st_size > 10_000_000):
+        url = f"{base}/{RMVPE_REPO}/resolve/main/{RMVPE_FILE}"
+        _download_file(url, rmvpe_dest, progress_cb=progress_cb, label="RMVPE/rmvpe.pt")
+    elif progress_cb:
+        progress_cb("rmvpe.pt (已存在)", 1.0)
     return target_dir
 
 
