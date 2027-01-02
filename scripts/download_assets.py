@@ -19,6 +19,8 @@ CONTENTVEC_FILES = (
 )
 RMVPE_REPO = "lj1995/VoiceConversionWebUI"
 RMVPE_FILE = "rmvpe.pt"
+GTCRN_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
+GTCRN_FILE = "gtcrn_simple.onnx"
 
 
 def is_contentvec_ready(assets_dir: Path = ASSETS_DIR) -> bool:
@@ -31,6 +33,11 @@ def is_contentvec_ready(assets_dir: Path = ASSETS_DIR) -> bool:
 def is_rmvpe_ready(assets_dir: Path = ASSETS_DIR) -> bool:
     p = Path(assets_dir) / RMVPE_FILE
     return p.exists() and p.stat().st_size > 10_000_000
+
+
+def is_gtcrn_ready(assets_dir: Path = ASSETS_DIR) -> bool:
+    p = Path(assets_dir) / GTCRN_FILE
+    return p.exists() and p.stat().st_size > 100_000
 
 
 def _download_file(
@@ -88,6 +95,15 @@ def download_contentvec(
         _download_file(url, rmvpe_dest, progress_cb=progress_cb, label="RMVPE/rmvpe.pt")
     elif progress_cb:
         progress_cb("rmvpe.pt (已存在)", 1.0)
+
+    gtcrn_dest = Path(assets_dir) / GTCRN_FILE
+    if not (gtcrn_dest.exists() and gtcrn_dest.stat().st_size > 100_000):
+        try:
+            _download_file(GTCRN_URL, gtcrn_dest, progress_cb=progress_cb, label="GTCRN/gtcrn_simple.onnx")
+        except Exception:
+            pass
+    elif progress_cb:
+        progress_cb("gtcrn_simple.onnx (已存在)", 1.0)
     return target_dir
 
 

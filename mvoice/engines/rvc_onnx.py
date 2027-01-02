@@ -181,11 +181,11 @@ def _export_rvc_pth_to_onnx(pth_path: Path) -> tuple[Path, str, bool, int]:
     use_f0 = bool(cpt.get("f0", 1))
     version = "v2" if cpt["weight"]["enc_p.emb_phone.weight"].shape[1] == 768 else "v1"
 
-    onnx_path = pth_path.with_suffix(".onnx")
+    onnx_path = pth_path.with_name(pth_path.stem + "_sh.onnx")
     if onnx_path.exists() and onnx_path.stat().st_size > 5_000_000:
         return onnx_path, version, use_f0, tgt_sr
 
-    logger.info("Exporting RVC model %s -> ONNX (one-time)...", pth_path.name)
+    logger.info("Exporting RVC model %s -> sliced ONNX (skip_head, one-time)...", pth_path.name)
     net_g = RvcSynthesizer(*cfg, version=version, use_f0=use_f0)
     net_g.load_state_dict(cpt["weight"], strict=False)
     net_g.eval()
@@ -207,12 +207,27 @@ def _export_rvc_pth_to_onnx(pth_path: Path) -> tuple[Path, str, bool, int]:
             nsff0: torch.Tensor,
             sid: torch.Tensor,
             rnd: torch.Tensor,
+            skip_head: torch.Tensor,
+            return_length: torch.Tensor,
         ) -> torch.Tensor:
             g = self.syn.emb_g(sid).unsqueeze(-1)
             m_p, logs_p, x_mask = self.syn.enc_p(phone, pitch, phone_lengths)
             z_p = (m_p + torch.exp(logs_p) * rnd * 0.66666) * x_mask
-            z = self.syn.flow(z_p, x_mask, g=g, reverse=True)
-            return self.syn.dec(z * x_mask, nsff0, g=g)
+            sh = skip_head[0]
+            rl = return_length[0]
+            flow_start = torch.clamp(sh - 16, min=0)
+            flow_end = sh + rl
+            margin = sh - flow_start
+            z_sub = self.syn.flow(
+                z_p[:, :, flow_start:flow_end],
+                x_mask[:, :, flow_start:flow_end],
+                g=g,
+                reverse=True,
+            )
+            z = z_sub[:, :, margin:]
+            m_sub = x_mask[:, :, sh:flow_end]
+            f0_sub = nsff0[:, sh:flow_end]
+            return self.syn.dec(z * m_sub, f0_sub, g=g)
 
     class _RvcNoF0Onnx(nn.Module):
         def __init__(self, syn: RvcSynthesizer) -> None:
@@ -225,20 +240,36 @@ def _export_rvc_pth_to_onnx(pth_path: Path) -> tuple[Path, str, bool, int]:
             phone_lengths: torch.Tensor,
             sid: torch.Tensor,
             rnd: torch.Tensor,
+            skip_head: torch.Tensor,
+            return_length: torch.Tensor,
         ) -> torch.Tensor:
             g = self.syn.emb_g(sid).unsqueeze(-1)
             m_p, logs_p, x_mask = self.syn.enc_p(phone, None, phone_lengths)
             z_p = (m_p + torch.exp(logs_p) * rnd * 0.66666) * x_mask
-            z = self.syn.flow(z_p, x_mask, g=g, reverse=True)
-            return self.syn.dec(z * x_mask, g=g)
+            sh = skip_head[0]
+            rl = return_length[0]
+            flow_start = torch.clamp(sh - 16, min=0)
+            flow_end = sh + rl
+            margin = sh - flow_start
+            z_sub = self.syn.flow(
+                z_p[:, :, flow_start:flow_end],
+                x_mask[:, :, flow_start:flow_end],
+                g=g,
+                reverse=True,
+            )
+            z = z_sub[:, :, margin:]
+            m_sub = x_mask[:, :, sh:flow_end]
+            return self.syn.dec(z * m_sub, g=g)
 
     in_dim = 768 if version == "v2" else 256
     inter_ch = int(cfg[2])
-    t_len = 60
+    t_len = 80
     dummy_phone = torch.randn(1, t_len, in_dim)
     dummy_len = torch.tensor([t_len], dtype=torch.long)
     dummy_sid = torch.tensor([0], dtype=torch.long)
     dummy_rnd = torch.randn(1, inter_ch, t_len)
+    dummy_sh = torch.tensor([60], dtype=torch.long)
+    dummy_rl = torch.tensor([20], dtype=torch.long)
 
     tmp_onnx = onnx_path.with_suffix(".onnx.tmp")
     if use_f0:
@@ -247,9 +278,9 @@ def _export_rvc_pth_to_onnx(pth_path: Path) -> tuple[Path, str, bool, int]:
         dummy_f0 = torch.full((1, t_len), 220.0, dtype=torch.float32)
         torch.onnx.export(
             wrapper,
-            (dummy_phone, dummy_len, dummy_pitch, dummy_f0, dummy_sid, dummy_rnd),
+            (dummy_phone, dummy_len, dummy_pitch, dummy_f0, dummy_sid, dummy_rnd, dummy_sh, dummy_rl),
             str(tmp_onnx),
-            input_names=["phone", "phone_lengths", "pitch", "nsff0", "sid", "rnd"],
+            input_names=["phone", "phone_lengths", "pitch", "nsff0", "sid", "rnd", "skip_head", "return_length"],
             output_names=["audio"],
             dynamic_axes={
                 "phone": {1: "frames"},
@@ -265,9 +296,9 @@ def _export_rvc_pth_to_onnx(pth_path: Path) -> tuple[Path, str, bool, int]:
         wrapper = _RvcNoF0Onnx(net_g).eval()
         torch.onnx.export(
             wrapper,
-            (dummy_phone, dummy_len, dummy_sid, dummy_rnd),
+            (dummy_phone, dummy_len, dummy_sid, dummy_rnd, dummy_sh, dummy_rl),
             str(tmp_onnx),
-            input_names=["phone", "phone_lengths", "sid", "rnd"],
+            input_names=["phone", "phone_lengths", "sid", "rnd", "skip_head", "return_length"],
             output_names=["audio"],
             dynamic_axes={
                 "phone": {1: "frames"},
@@ -380,7 +411,7 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
                 cand = faiss.deserialize_index(np.frombuffer(raw, dtype=np.uint8))
                 if int(cand.d) == expected_dim:
                     index = cand
-                    big_npy = index.reconstruct_n(0, index.ntotal)
+                    big_npy = index.reconstruct_n(0, index.ntotal).astype(np.float16, copy=False)
             except Exception as exc:
                 logger.warning("DirectML engine skipped FAISS index: %s", exc)
 
@@ -482,7 +513,8 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
             score, ix = self._index.search(npy, k=k)
             w = np.square(1.0 / np.maximum(score, 1e-6))
             w /= np.sum(w, axis=1, keepdims=True)
-            retrieved = np.sum(self._big_npy[ix] * np.expand_dims(w, axis=2), axis=1)
+            vecs = self._big_npy[ix].astype(np.float32, copy=False)
+            retrieved = np.sum(vecs * np.expand_dims(w, axis=2), axis=1)
             blended = retrieved[None, :] * params.index_rate + feats[:, start_50:] * (1.0 - params.index_rate)
             feats = blended if start_50 == 0 else np.concatenate([feats[:, :start_50], blended], axis=1)
 
@@ -492,9 +524,15 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
             feats0 = np.repeat(feats0, 2, axis=1)
 
         p_len = feats.shape[1]
+        formant_val = float(np.clip(params.formant_shift, -1.0, 1.0))
+        formant_semi = formant_val * 2.5 if abs(formant_val) >= 0.03 else 0.0
+        formant_factor = float(2.0 ** (formant_semi / 12.0)) if abs(formant_semi) > 1e-3 else 1.0
+
         feed: dict[str, np.ndarray] = {}
         if self._use_f0:
-            pitch_c, pitch_f0 = self._extract_f0_cpu(wav_16k, p_len, params.pitch_semitones)
+            pitch_c, pitch_f0 = self._extract_f0_cpu(
+                wav_16k, p_len, params.pitch_semitones - formant_semi
+            )
             p_len = min(p_len, pitch_c.shape[1])
             feats = feats[:, :p_len, :]
             pitch_c = pitch_c[:, :p_len]
@@ -508,20 +546,33 @@ class RvcOnnxDirectMlEngine(BaseVoiceEngine):
             feed["pitch"] = pitch_c
             feed["nsff0"] = pitch_f0
 
+        if params.return_frames > 0 and p_len > params.return_frames:
+            ret_len = int(params.return_frames)
+            sh = p_len - ret_len
+        else:
+            ret_len = p_len
+            sh = 0
+
         feed["phone"] = feats.astype(np.float32)
         feed["phone_lengths"] = np.array([p_len], dtype=np.int64)
         feed["sid"] = np.array([params.speaker_id], dtype=np.int64)
         feed["rnd"] = self._rng.standard_normal((1, self._inter_ch, p_len)).astype(np.float32)
+        feed["skip_head"] = np.array([sh], dtype=np.int64)
+        feed["return_length"] = np.array([ret_len], dtype=np.int64)
 
-        # 4. RVC Synthesizer on DirectML (Intel iGPU)
+        # 4. Sliced RVC Synthesizer on DirectML (Intel iGPU, 3~4x faster via skip_head!)
         wav_out = self._rvc_sess.run(None, feed)[0][0, 0].astype(np.float32)
 
-        if self._tgt_sr != sample_rate:
-            wav_out = resample_poly(wav_out, sample_rate, self._tgt_sr).astype(np.float32)
+        eff_sr = max(16000, int(round(self._tgt_sr * formant_factor / 200.0) * 200))
+        if eff_sr != sample_rate:
+            wav_out = resample_poly(wav_out, sample_rate, eff_sr).astype(np.float32)
 
-        if wav_out.size > x.size:
-            wav_out = wav_out[-x.size :]
-        elif wav_out.size < x.size:
-            wav_out = np.pad(wav_out, (x.size - wav_out.size, 0), mode="constant")
+        target_samples = (
+            int(round(ret_len * sample_rate / 100.0)) if params.return_frames > 0 else x.size
+        )
+        if wav_out.size > target_samples:
+            wav_out = wav_out[-target_samples:]
+        elif wav_out.size < target_samples:
+            wav_out = np.pad(wav_out, (target_samples - wav_out.size, 0), mode="constant")
 
         return np.clip(wav_out, -0.98, 0.98).astype(np.float32)

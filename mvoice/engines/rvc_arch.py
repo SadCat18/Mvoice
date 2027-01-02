@@ -885,6 +885,7 @@ class RvcSynthesizer(nn.Module):
         sid: torch.Tensor,
         skip_head: int | None = None,
         return_length: int | None = None,
+        formant_factor: float = 1.0,
     ) -> torch.Tensor:
         g = self.emb_g(sid).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
@@ -910,9 +911,20 @@ class RvcSynthesizer(nn.Module):
         else:
             z = self.flow(z_p, x_mask, g=g, reverse=True)
 
+        z_dec = z * x_mask
+        # Real-time vocal-tract formant shift (paired with output resampling by `formant_factor`)
+        if abs(formant_factor - 1.0) > 1e-3:
+            target_t = max(1, int(round(z_dec.shape[2] * formant_factor)))
+            if target_t != z_dec.shape[2]:
+                z_dec = F.interpolate(z_dec, size=target_t, mode="linear", align_corners=False)
+                if nsff0 is not None:
+                    nsff0 = F.interpolate(
+                        nsff0.unsqueeze(1).float(), size=target_t, mode="nearest"
+                    ).squeeze(1).to(z_dec.dtype)
+
         if self.use_f0:
             assert nsff0 is not None
-            o = self.dec(z * x_mask, nsff0, g=g)
+            o = self.dec(z_dec, nsff0, g=g)
         else:
-            o = self.dec(z * x_mask, g=g)
+            o = self.dec(z_dec, g=g)
         return o

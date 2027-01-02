@@ -165,9 +165,11 @@ class RealtimeAudioEngine:
         self._on_error: Callable[[str], None] | None = None
         self._last_vram_poll = 0.0
         self._prev_ai_active = False
-        self._warmed_key: tuple[int, int, str] = (0, 0, "")
+        self._warmed_key: tuple[int, int, str, int] = (0, 0, "", 0)
         self._prev_raw_chunk: np.ndarray | None = None
         self._prev_vad_active: bool = False
+        self._last_speech_ts: float = time.perf_counter()
+        self._idle_trimmed: bool = False
 
     def set_error_callback(self, callback: Callable[[str], None]) -> None:
         self._on_error = callback
@@ -230,13 +232,15 @@ class RealtimeAudioEngine:
         self._effects.reset()
         self._sola = SolaStitcher(
             crossfade_samples=int(self._sr * self.config.audio.crossfade_ms / 1000),
-            search_samples=int(self._sr * 0.010),
+            search_samples=int(self._sr * (0.008 if self.config.audio.block_ms <= 45 else 0.010)),
         )
         self._ai_context_buf = np.zeros(self._sr * 3, dtype=np.float32)
         self._in_ready.clear()
         self._prev_ai_active = False
         self._prev_raw_chunk = None
         self._prev_vad_active = False
+        self._last_speech_ts = time.perf_counter()
+        self._idle_trimmed = False
         self._in_ring.overruns = 0
         self._out_ring.underruns = 0
 
@@ -421,20 +425,21 @@ class RealtimeAudioEngine:
                 and self.ai_engine.is_loaded
             )
 
-            # Use 20ms blocks for DSP/Bypass; exact 10ms-aligned 60~256ms blocks for AI
+            # Use 20ms blocks for DSP/Bypass; exact 10ms-aligned 40~256ms blocks for AI
             if ai_ready:
-                block_ms = max(60, min(260, int(round(cfg.audio.block_ms / 10.0) * 10)))
+                block_ms = max(40, min(260, int(round(cfg.audio.block_ms / 10.0) * 10)))
             else:
                 block_ms = 20
             block_samples = int(self._sr * block_ms / 1000)
             self._wanted_block = block_samples
 
             # Zero-backlog input cap (allow 2 blocks so transient GPU wake-up never clips a word)
-            self._trim_ring_backlog(self._in_ring, max(block_samples * 2, int(self._sr * 0.20)))
+            self._trim_ring_backlog(self._in_ring, max(block_samples * 2, int(self._sr * 0.16)))
             chunk = self._in_ring.pop(block_samples, pad_zeros=False)
             if chunk is None:
-                # One-time CUDA TLS warmup on the worker thread for the exact active (engine, block, f0) shape
-                warm_key = (id(self.ai_engine), block_ms, cfg.ai.f0_method_realtime)
+                # One-time CUDA TLS + CUDA Graph warmup on the worker thread for the active shape
+                formant_q = int(round(cfg.dsp.formant_shift * 20))
+                warm_key = (id(self.ai_engine), block_ms, cfg.ai.f0_method_realtime, formant_q)
                 if ai_ready and warm_key != self._warmed_key:
                     self._warmed_key = warm_key
                     try:
@@ -451,6 +456,7 @@ class RealtimeAudioEngine:
                                 dummy,
                                 self._sr,
                                 ConversionParams(
+                                    formant_shift=cfg.dsp.formant_shift,
                                     index_rate=cfg.ai.index_rate,
                                     f0_method=cfg.ai.f0_method_realtime,
                                     return_frames=ret_f,
@@ -497,10 +503,27 @@ class RealtimeAudioEngine:
             elif ai_ready:
                 if not pre.vad_active:
                     processed = self._sola.fade_to_silence(block_samples)
+                    idle_s = int(getattr(cfg.ai, "idle_trim_seconds", 90))
+                    if (
+                        idle_s > 0
+                        and not self._idle_trimmed
+                        and (time.perf_counter() - self._last_speech_ts) >= idle_s
+                    ):
+                        self._idle_trimmed = True
+                        trim_fn = getattr(self.ai_engine, "trim_vram_cache", None)
+                        if callable(trim_fn):
+                            try:
+                                trim_fn()
+                            except Exception:
+                                pass
                 else:
+                    self._last_speech_ts = time.perf_counter()
+                    self._idle_trimmed = False
                     did_ai_infer = True
                     t_inf = time.perf_counter()
                     extra_ms = max(400, min(2200, int(cfg.audio.extra_context_ms)))
+                    if cfg.ai.engine == "rvc_onnx":
+                        extra_ms = min(extra_ms, 550)
                     extra_samples = int(self._sr * extra_ms / 1000)
                     need_samples = block_samples + self._sola.crossfade_samples + self._sola.search_samples
                     # Align total window & return_frames to exact 10ms RVC frames
@@ -511,6 +534,7 @@ class RealtimeAudioEngine:
                     window = self._ai_context_buf[-win_len:].copy()
                     params = ConversionParams(
                         pitch_semitones=cfg.dsp.pitch_semitones,
+                        formant_shift=cfg.dsp.formant_shift,
                         index_rate=cfg.ai.index_rate,
                         protect=cfg.ai.protect,
                         rms_mix_rate=cfg.ai.rms_mix_rate,

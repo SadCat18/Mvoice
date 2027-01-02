@@ -77,6 +77,7 @@ class AiSettings:
     rms_mix_rate: float = 0.25
     fp16: bool = True
     unload_vram_on_dsp: bool = True
+    idle_trim_seconds: int = 90  # 0 = disabled; >0 = release unused CUDA cache after N sec silence
     directml_device_id: int = -1  # -1 = auto-select Intel iGPU if available, else 0
 
 

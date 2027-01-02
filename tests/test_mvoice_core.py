@@ -377,3 +377,82 @@ def test_rvc_netg_cuda_graph_no_dangling_tensors() -> None:
     assert torch.isfinite(out_graph).all()
     assert float((out_graph - out_eager).abs().max().item()) < 5e-3
     eng.unload_model()
+
+
+def test_gtcrn_onnx_streaming_denoiser() -> None:
+    from mvoice.dsp.vad_denoise import GtcrnSpeechDenoiser
+
+    gt = GtcrnSpeechDenoiser(sample_rate=48000)
+    if not gt.available:
+        return
+    sr = 48000
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    rng = np.random.default_rng(123)
+    noise = (rng.standard_normal(t.size) * 0.03).astype(np.float32)
+    speech = (0.20 * np.sin(2.0 * np.pi * 220.0 * t) + 0.10 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    # Stream in 80ms blocks (3840 samples)
+    blk = 3840
+    out_n = np.concatenate([gt.process(noise[i : i + blk]) for i in range(0, noise.size - blk + 1, blk)])
+    gt.reset()
+    out_s = np.concatenate(
+        [gt.process((speech + noise)[i : i + blk]) for i in range(0, speech.size - blk + 1, blk)]
+    )
+    assert out_n.size > 0 and np.isfinite(out_n).all()
+    assert out_s.size > 0 and np.isfinite(out_s).all()
+    # Steady noise must be attenuated strongly vs noisy speech
+    assert float(np.sqrt(np.mean(out_n[-3840:] ** 2))) < float(np.sqrt(np.mean(noise[-3840:] ** 2))) * 0.6
+
+
+def test_pitch_calibrate_yin_and_recommender() -> None:
+    from mvoice.config import VoicePreset
+    from mvoice.dsp.pitch_calibrate import estimate_speaking_f0, recommend_voice_tuning
+
+    sr = 48000
+    t = np.arange(int(sr * 1.2), dtype=np.float32) / sr
+    # Synthetic male voice harmonics at 130 Hz
+    voice = (
+        0.25 * np.sin(2.0 * np.pi * 130.0 * t)
+        + 0.15 * np.sin(2.0 * np.pi * 260.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 390.0 * t)
+    ).astype(np.float32)
+    hz, ratio = estimate_speaking_f0(voice, sample_rate=sr)
+    assert ratio > 0.7
+    assert abs(hz - 130.0) < 3.0
+
+    girl = VoicePreset(id="ai-yangyang", name="温柔少女 · 秧秧", mode="ai", pitch_semitones=10.0)
+    semi, formant, tgt = recommend_voice_tuning(hz, girl)
+    assert 9.5 <= semi <= 12.5
+    assert formant >= 0.25
+    assert tgt == 255.0
+
+
+def test_rvc_synthesizer_formant_shift_and_headset_rank() -> None:
+    from mvoice.audio.devices import _physical_mic_rank
+
+    assert _physical_mic_rank("耳机麦克风 (HyperX Cloud III)") < _physical_mic_rank("麦克风阵列 (Realtek(R) Audio)")
+    assert _physical_mic_rank("麦克风阵列 (Realtek(R) Audio)") < _physical_mic_rank("CABLE Output (VB-Audio Virtual Cable)")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    is_half = device.type == "cuda"
+    rvc_cfg = [
+        1025, 32, 192, 192, 768, 2, 6, 3, 0, "1",
+        [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+        [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+    ]
+    net = RvcSynthesizer(*rvc_cfg, version="v2", use_f0=True).eval().to(device)
+    if is_half:
+        net = net.half()
+    dtype = torch.float16 if is_half else torch.float32
+    phone = torch.randn(1, 60, 768, device=device, dtype=dtype)
+    p_len = torch.tensor([60], device=device, dtype=torch.long)
+    pitch = torch.randint(1, 200, (1, 60), device=device, dtype=torch.long)
+    nsff0 = torch.full((1, 60), 220.0, device=device, dtype=dtype)
+    sid = torch.tensor([0], device=device, dtype=torch.long)
+
+    factor = 1.15
+    ret = 12
+    out = net.infer(phone, p_len, pitch, nsff0, sid, skip_head=48, return_length=ret, formant_factor=factor)
+    expected_frames = int(round(ret * factor))
+    assert out.shape == (1, 1, expected_frames * 400)
+    assert torch.isfinite(out).all()

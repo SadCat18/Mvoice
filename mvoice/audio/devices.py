@@ -57,6 +57,20 @@ def _hostapi_priority(hostapi_name: str) -> int:
     return 3
 
 
+def _physical_mic_rank(name: str) -> int:
+    """Prefer external headset / USB / boom microphones over built-in laptop microphone arrays."""
+    low = name.lower()
+    if _is_virtual_device_name(name):
+        return 100
+    headset_kw = ("hyperx", "headset", "usb", "耳麦", "耳机", "cloud", "razer", "logitech", "steelseries", "sennheiser", "sony", "rode", "shure", "blue", "fifine", "maono")
+    if any(k in low for k in headset_kw):
+        return 0
+    array_kw = ("麦克风阵列", "microphone array", "internal", "内置")
+    if any(k in low for k in array_kw):
+        return 20
+    return 10
+
+
 def list_audio_devices(prefer_wasapi: bool = True) -> tuple[list[AudioDeviceInfo], list[AudioDeviceInfo]]:
     """Return (input_devices, output_devices), preferring WASAPI and deduplicating nicely."""
     hostapis = sd.query_hostapis()
@@ -90,7 +104,14 @@ def list_audio_devices(prefer_wasapi: bool = True) -> tuple[list[AudioDeviceInfo
         if wasapi_out:
             outputs = wasapi_out
 
-    inputs.sort(key=lambda d: (_hostapi_priority(d.hostapi), d.is_virtual_cable, d.name.lower()))
+    inputs.sort(
+        key=lambda d: (
+            _hostapi_priority(d.hostapi),
+            d.is_virtual_cable,
+            _physical_mic_rank(d.name),
+            d.name.lower(),
+        )
+    )
     outputs.sort(key=lambda d: (_hostapi_priority(d.hostapi), not d.is_virtual_cable, d.name.lower()))
     return inputs, outputs
 
@@ -165,9 +186,9 @@ def resolve_device_id(
                 return d.id
     except Exception:
         pass
-    # Prefer non-virtual physical device when not looking for virtual cable
+    # Prefer external headset mic over built-in laptop array when falling back on physical devices
     if not prefer_virtual:
-        for d in devices:
-            if not d.is_virtual_cable:
-                return d.id
+        physicals = [d for d in devices if not d.is_virtual_cable]
+        if physicals:
+            return physicals[0].id
     return devices[0].id

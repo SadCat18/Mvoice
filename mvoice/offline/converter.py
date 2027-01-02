@@ -89,6 +89,7 @@ def convert_audio_file(
             progress_cb(0.25, f"正在运行 AI 变声 ({ai_engine.model_name})...")
         params = ConversionParams(
             pitch_semitones=config.dsp.pitch_semitones,
+            formant_shift=config.dsp.formant_shift,
             index_rate=config.ai.index_rate,
             protect=config.ai.protect,
             rms_mix_rate=config.ai.rms_mix_rate,

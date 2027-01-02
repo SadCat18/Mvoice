@@ -11,6 +11,7 @@ import numpy as np
 @dataclass
 class ConversionParams:
     pitch_semitones: float = 0.0
+    formant_shift: float = 0.0  # [-1.0, +1.0] -> maps to +-2.5 semitones vocal-tract formant shift
     index_rate: float = 0.30
     protect: float = 0.33
     rms_mix_rate: float = 0.25

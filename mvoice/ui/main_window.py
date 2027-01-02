@@ -30,6 +30,7 @@ from mvoice.audio.stream_engine import RealtimeAudioEngine
 from mvoice.audio.win_default_mic import DefaultMicGuard
 from mvoice.config import BASE_DIR, RVC_DIR, AppConfig, VoicePreset
 from mvoice.dsp.effects import DspEffectChain
+from mvoice.dsp.pitch_calibrate import estimate_speaking_f0, recommend_voice_tuning
 from mvoice.dsp.vad_denoise import PreDspProcessor
 from mvoice.engines.base import BaseVoiceEngine, ConversionParams
 from mvoice.hotkeys.win_hotkey import WinGlobalHotkeyManager
@@ -172,6 +173,7 @@ class _SelfTestWorker(QThread):
             ):
                 params = ConversionParams(
                     pitch_semitones=self._config.dsp.pitch_semitones,
+                    formant_shift=self._config.dsp.formant_shift,
                     index_rate=self._config.ai.index_rate,
                     protect=self._config.ai.protect,
                     rms_mix_rate=self._config.ai.rms_mix_rate,
@@ -196,6 +198,52 @@ class _SelfTestWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _PitchCalibrateWorker(QThread):
+    """Records 3s of normal speech, estimates speaking F0, and recommends pitch + formant."""
+
+    status_changed = Signal(str)
+    finished_ok = Signal(float, float, float, str)  # user_f0, rec_pitch, rec_formant, preset_name
+    failed = Signal(str)
+
+    def __init__(self, config: AppConfig) -> None:
+        super().__init__()
+        self._config = config
+
+    def run(self) -> None:
+        try:
+            sr = self._config.audio.sample_rate
+            ins, _ = list_audio_devices(prefer_wasapi=True)
+            in_dev = resolve_device_id(
+                ins,
+                self._config.audio.input_device_id,
+                self._config.audio.input_device_name,
+                prefer_virtual=False,
+            )
+            if in_dev is None:
+                raise RuntimeError("未找到可用的物理麦克风设备。")
+            in_info = sd.query_devices(in_dev, kind="input")
+            in_ch = min(2, max(1, int(in_info["max_input_channels"])))
+
+            chunks: list[np.ndarray] = []
+            for sec in range(3, 0, -1):
+                self.status_changed.emit(f"请正常说话测音高 ({sec}s)...")
+                seg = sd.rec(sr, samplerate=sr, channels=in_ch, device=in_dev, dtype="float32")
+                sd.wait()
+                chunks.append(seg[:, 0] if in_ch == 1 else seg.mean(axis=1))
+            raw = np.concatenate(chunks).astype(np.float32)
+
+            self.status_changed.emit("正在分析声线基频...")
+            user_f0, _ = estimate_speaking_f0(raw, sample_rate=sr)
+            preset = next(
+                (p for p in self._config.presets if p.id == self._config.active_preset_id),
+                self._config.presets[0],
+            )
+            rec_pitch, rec_formant, _ = recommend_voice_tuning(user_f0, preset)
+            self.finished_ok.emit(user_f0, rec_pitch, rec_formant, preset.name)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class MvoiceMainWindow(FluentWindow):
     """Mvoice Win11 Fluent Dark main window."""
 
@@ -205,6 +253,7 @@ class MvoiceMainWindow(FluentWindow):
         self._quitting = False
         self._model_loader: _ModelLoadWorker | None = None
         self._self_tester: _SelfTestWorker | None = None
+        self._pitch_calibrator: _PitchCalibrateWorker | None = None
         self._was_running_before_selftest = False
         self.ai_engine: BaseVoiceEngine | None = None
         self._active_engine_kind: str = config.ai.engine
@@ -253,6 +302,7 @@ class MvoiceMainWindow(FluentWindow):
         # Wire UI signals
         self.voice_page.startStopRequested.connect(self._toggle_stream)
         self.voice_page.selfTestRequested.connect(self._start_self_test)
+        self.voice_page.pitchCalibrateRequested.connect(self._start_pitch_calibrate)
         self.voice_page.voiceToggleRequested.connect(self._set_voice_enabled)
         self.voice_page.monitorToggleRequested.connect(self._set_monitor_enabled)
         self.voice_page.modeSwitchRequested.connect(self._switch_mode)
@@ -413,6 +463,65 @@ class MvoiceMainWindow(FluentWindow):
         self.voice_page.self_test_btn.setEnabled(True)
         self.voice_page.start_btn.setEnabled(True)
         InfoBar.error("自测失败", err, parent=self, duration=4500)
+
+    def _start_pitch_calibrate(self) -> None:
+        if self._pitch_calibrator is not None and self._pitch_calibrator.isRunning():
+            return
+        self._was_running_before_selftest = self.audio_engine.is_running
+        if self._was_running_before_selftest:
+            self.audio_engine.stop()
+            self.voice_page.set_running(False)
+
+        self.voice_page.pitch_cal_btn.setEnabled(False)
+        self.voice_page.self_test_btn.setEnabled(False)
+        self.voice_page.start_btn.setEnabled(False)
+        self._pitch_calibrator = _PitchCalibrateWorker(self.config)
+        self._pitch_calibrator.status_changed.connect(
+            lambda txt: self.voice_page.pitch_cal_btn.setText(txt)
+        )
+        self._pitch_calibrator.finished_ok.connect(self._on_pitch_cal_done)
+        self._pitch_calibrator.failed.connect(self._on_pitch_cal_failed)
+        self._pitch_calibrator.start()
+
+    def _on_pitch_cal_done(
+        self, user_f0: float, rec_pitch: float, rec_formant: float, preset_name: str
+    ) -> None:
+        self.voice_page.pitch_cal_btn.setText("3 秒测音高匹配")
+        self.voice_page.pitch_cal_btn.setEnabled(True)
+        self.voice_page.self_test_btn.setEnabled(True)
+        self.voice_page.start_btn.setEnabled(True)
+
+        self.config.dsp.pitch_semitones = rec_pitch
+        self.config.dsp.formant_shift = rec_formant
+        preset = next(
+            (p for p in self.config.presets if p.id == self.config.active_preset_id), None
+        )
+        if preset is not None:
+            preset.pitch_semitones = rec_pitch
+            preset.formant_shift = rec_formant
+        self.voice_page.sync_sliders_from_config()
+        self.voice_page.rebuild_presets()
+        self._save_config()
+
+        if self._was_running_before_selftest:
+            try:
+                self.audio_engine.start()
+                self.voice_page.set_running(True)
+            except Exception:
+                pass
+        InfoBar.success(
+            "音高自动匹配完成",
+            f"你的基频约 {user_f0:.0f} Hz，已为「{preset_name}」设为 音高 {rec_pitch:+.1f} 半音 · 共振峰 {rec_formant:+.2f}！",
+            parent=self,
+            duration=5000,
+        )
+
+    def _on_pitch_cal_failed(self, err: str) -> None:
+        self.voice_page.pitch_cal_btn.setText("3 秒测音高匹配")
+        self.voice_page.pitch_cal_btn.setEnabled(True)
+        self.voice_page.self_test_btn.setEnabled(True)
+        self.voice_page.start_btn.setEnabled(True)
+        InfoBar.warning("测音高未完成", err, parent=self, duration=4500)
 
     def _set_voice_enabled(self, enabled: bool) -> None:
         self.audio_engine.set_voice_enabled(enabled)

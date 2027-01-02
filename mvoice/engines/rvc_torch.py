@@ -47,10 +47,12 @@ class RvcTorchEngine(BaseVoiceEngine):
         self._net_g: RvcSynthesizer | None = None
         self._index = None
         self._big_npy: np.ndarray | None = None
+        self._big_gpu: torch.Tensor | None = None
+        self._big_gpu_norm2: torch.Tensor | None = None
         self._resamplers: dict[tuple[int, int], torchaudio.transforms.Resample] = {}
         self._graph_pool = None
         self._hubert_graphs: dict[tuple[int, str], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
-        self._netg_graphs: dict[tuple[int, int, int, bool], tuple] = {}
+        self._netg_graphs: dict[tuple[int, int, int, bool, int], tuple] = {}
 
         self._model_path: str = ""
         self._model_name: str = ""
@@ -199,6 +201,8 @@ class RvcTorchEngine(BaseVoiceEngine):
 
         index = None
         big_npy = None
+        big_gpu = None
+        big_gpu_norm2 = None
         expected_dim = 768 if version == "v2" else 256
         if index_path and Path(index_path).exists():
             try:
@@ -219,7 +223,19 @@ class RvcTorchEngine(BaseVoiceEngine):
                     index = cand_idx
                     # Store vectors in float16 to cut system RAM usage in half on large indexes
                     big_npy = index.reconstruct_n(0, index.ntotal).astype(np.float16, copy=False)
-                    logger.info("Loaded FAISS index (%d vectors, fp16): %s", index.ntotal, index_path)
+                    # For compact indexes (<= 60k vectors, <= ~90MB VRAM), run exact top-8 retrieval
+                    # 100% on GPU FP16 -> eliminates mid-pipeline CPU sync & OpenMP usage!
+                    if self.device.type == "cuda" and int(index.ntotal) <= 60_000:
+                        big_gpu = torch.from_numpy(big_npy).to(self.device, dtype=torch.float16)
+                        big_gpu_norm2 = big_gpu.float().pow(2).sum(dim=1)
+                        logger.info(
+                            "Loaded GPU-FP16 FAISS index (%d vectors, %.1fMB VRAM): %s",
+                            index.ntotal,
+                            big_gpu.numel() * 2 / 1e6,
+                            index_path,
+                        )
+                    else:
+                        logger.info("Loaded CPU-FAISS index (%d vectors, fp16 RAM): %s", index.ntotal, index_path)
             except Exception as exc:
                 logger.warning("Failed to load FAISS index %s: %s", index_path, exc)
 
@@ -227,6 +243,8 @@ class RvcTorchEngine(BaseVoiceEngine):
         self._net_g = net_g
         self._index = index
         self._big_npy = big_npy
+        self._big_gpu = big_gpu
+        self._big_gpu_norm2 = big_gpu_norm2
         self._tgt_sr = tgt_sr
         self._version = version
         self._use_f0 = use_f0
@@ -267,15 +285,24 @@ class RvcTorchEngine(BaseVoiceEngine):
         key = (orig_sr, target_sr)
         resampler = self._resamplers.get(key)
         if resampler is None:
+            if len(self._resamplers) >= 10:
+                self._resamplers.clear()
             resampler = torchaudio.transforms.Resample(orig_sr, target_sr).to(self.device)
             self._resamplers[key] = resampler
         return resampler(wav_t.float())
+
+    def trim_vram_cache(self) -> None:
+        """Release unused PyTorch allocator cache safely while keeping loaded weights & graphs intact."""
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def unload_model(self, keep_base_assets: bool = False) -> None:
         self._clear_cuda_graphs(keep_base=keep_base_assets)
         self._net_g = None
         self._index = None
         self._big_npy = None
+        self._big_gpu = None
+        self._big_gpu_norm2 = None
         self._model_path = ""
         self._model_name = ""
         if not keep_base_assets:
@@ -341,6 +368,7 @@ class RvcTorchEngine(BaseVoiceEngine):
         sid_t: torch.Tensor,
         skip_head: int | None,
         return_length: int | None,
+        formant_factor: float = 1.0,
         use_cuda_graph: bool = False,
     ) -> torch.Tensor:
         assert self._net_g is not None
@@ -359,9 +387,12 @@ class RvcTorchEngine(BaseVoiceEngine):
                 sid_t,
                 skip_head=skip_head,
                 return_length=return_length,
+                formant_factor=formant_factor,
             )
 
-        key = (p_len, int(skip_head), int(return_length), self._use_f0)
+        scaled_ret = max(1, int(round(return_length * formant_factor)))
+        eff_factor = scaled_ret / float(return_length) if abs(formant_factor - 1.0) > 1e-3 else 1.0
+        key = (p_len, int(skip_head), int(return_length), self._use_f0, scaled_ret)
         entry = self._netg_graphs.get(key)
         if entry is None:
             try:
@@ -380,6 +411,7 @@ class RvcTorchEngine(BaseVoiceEngine):
                         _ = self._net_g.infer(
                             s_feats, s_plen, s_pc, s_f0, s_sid,
                             skip_head=skip_head, return_length=return_length,
+                            formant_factor=eff_factor,
                         )
                 torch.cuda.current_stream(device=self.device).wait_stream(s)
                 g = torch.cuda.CUDAGraph()
@@ -387,6 +419,7 @@ class RvcTorchEngine(BaseVoiceEngine):
                     s_out = self._net_g.infer(
                         s_feats, s_plen, s_pc, s_f0, s_sid,
                         skip_head=skip_head, return_length=return_length,
+                        formant_factor=eff_factor,
                     )
                 entry = (g, s_feats, s_plen, s_pc, s_f0, s_sid, s_out)
                 self._netg_graphs[key] = entry
@@ -395,6 +428,7 @@ class RvcTorchEngine(BaseVoiceEngine):
                 return self._net_g.infer(
                     feats, p_len_t, pitch_coarse, pitch_f0, sid_t,
                     skip_head=skip_head, return_length=return_length,
+                    formant_factor=eff_factor,
                 )
 
         g, s_feats, _s_plen, s_pc, s_f0, s_sid, s_out = entry
@@ -542,7 +576,7 @@ class RvcTorchEngine(BaseVoiceEngine):
 
         feats0 = feats.clone() if (self._use_f0 and params.protect < 0.5) else None
 
-        # 3. Tail-only FAISS retrieval when streaming (up to 9x faster, <0.5ms!)
+        # 3. Tail-only FAISS retrieval (100% GPU FP16 when <=60k vectors -> zero CPU sync!)
         if (
             self._index is not None
             and self._big_npy is not None
@@ -554,16 +588,31 @@ class RvcTorchEngine(BaseVoiceEngine):
                 start_50 = t50 - tail_50
             else:
                 start_50 = 0
-            npy = feats[0, start_50:].float().cpu().numpy()
             k = min(8, int(self._index.ntotal))
-            score, ix = self._index.search(npy, k=k)
-            weight = np.square(1.0 / np.maximum(score, 1e-6))
-            weight /= np.sum(weight, axis=1, keepdims=True)
-            vecs = self._big_npy[ix].astype(np.float32, copy=False)
-            retrieved = np.sum(vecs * np.expand_dims(weight, axis=2), axis=1)
-            retrieved_t = torch.from_numpy(retrieved).unsqueeze(0).to(
-                device=self.device, dtype=feats.dtype
-            )
+            if self._big_gpu is not None and self._big_gpu_norm2 is not None:
+                q = feats[0, start_50:].to(dtype=torch.float16)
+                dots = torch.matmul(q, self._big_gpu.t())
+                d2 = (
+                    q.float().pow(2).sum(dim=1, keepdim=True)
+                    + self._big_gpu_norm2.unsqueeze(0)
+                    - 2.0 * dots.float()
+                ).clamp(min=1e-6)
+                vals, idxs = torch.topk(d2, k=k, dim=1, largest=False)
+                w = 1.0 / (vals * vals)
+                w = w / torch.clamp(w.sum(dim=1, keepdim=True), min=1e-9)
+                retrieved_t = (
+                    (self._big_gpu[idxs].float() * w.unsqueeze(-1)).sum(dim=1).unsqueeze(0).to(feats.dtype)
+                )
+            else:
+                npy = feats[0, start_50:].float().cpu().numpy()
+                score, ix = self._index.search(npy, k=k)
+                weight = np.square(1.0 / np.maximum(score, 1e-6))
+                weight /= np.sum(weight, axis=1, keepdims=True)
+                vecs = self._big_npy[ix].astype(np.float32, copy=False)
+                retrieved = np.sum(vecs * np.expand_dims(weight, axis=2), axis=1)
+                retrieved_t = torch.from_numpy(retrieved).unsqueeze(0).to(
+                    device=self.device, dtype=feats.dtype
+                )
             blended = retrieved_t * params.index_rate + feats[:, start_50:] * (1.0 - params.index_rate)
             if start_50 == 0:
                 feats = blended
@@ -585,13 +634,18 @@ class RvcTorchEngine(BaseVoiceEngine):
         if feats0 is not None:
             feats0 = feats0[:, :p_len, :]
 
+        # Real-time AI formant shift (vocal tract scaling): shift F0 by -qf and speed-resample output by 2^(qf/12)
+        formant_val = float(np.clip(params.formant_shift, -1.0, 1.0))
+        formant_semi = formant_val * 2.5 if abs(formant_val) >= 0.03 else 0.0
+        formant_factor = float(2.0 ** (formant_semi / 12.0)) if abs(formant_semi) > 1e-3 else 1.0
+
         pitch_coarse = None
         pitch_f0 = None
         if self._use_f0:
             pitch_coarse, pitch_f0 = self._extract_f0(
                 wav_16k_t,
                 p_len,
-                params.pitch_semitones,
+                params.pitch_semitones - formant_semi,
                 f0_method=params.f0_method,
                 use_cuda_graph=use_graph,
             )
@@ -619,9 +673,20 @@ class RvcTorchEngine(BaseVoiceEngine):
             sid_t,
             skip_head=skip_head,
             return_length=return_length,
+            formant_factor=formant_factor,
             use_cuda_graph=use_graph,
         )
-        wav_out_t = self._gpu_resample(audio_out[0], self._tgt_sr, sample_rate)
+        if abs(formant_factor - 1.0) > 1e-3:
+            # Quantize effective sr to 200Hz steps so GPU resampler cache stays tiny & fast
+            actual_factor = (
+                max(1, int(round(return_length * formant_factor))) / float(return_length)
+                if return_length is not None
+                else formant_factor
+            )
+            eff_src_sr = max(16000, int(round(self._tgt_sr * actual_factor / 200.0) * 200))
+        else:
+            eff_src_sr = self._tgt_sr
+        wav_out_t = self._gpu_resample(audio_out[0], eff_src_sr, sample_rate)
         wav_out = wav_out_t[0].float().cpu().numpy()
 
         # Match length & natural RMS dynamics against the exact corresponding tail of `x`

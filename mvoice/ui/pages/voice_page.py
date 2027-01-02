@@ -102,6 +102,7 @@ class VoicePage(ScrollArea):
 
     startStopRequested = Signal()
     selfTestRequested = Signal()
+    pitchCalibrateRequested = Signal()
     voiceToggleRequested = Signal(bool)
     monitorToggleRequested = Signal(bool)
     modeSwitchRequested = Signal(str)  # "ai" | "dsp"
@@ -138,6 +139,11 @@ class VoicePage(ScrollArea):
         )
         hdr.addLayout(title_box)
         hdr.addStretch(1)
+
+        self.pitch_cal_btn = PushButton(FluentIcon.SPEED_HIGH, "3 秒测音高匹配")
+        self.pitch_cal_btn.setFixedHeight(42)
+        self.pitch_cal_btn.clicked.connect(self.pitchCalibrateRequested.emit)
+        hdr.addWidget(self.pitch_cal_btn)
 
         self.self_test_btn = PushButton(FluentIcon.MICROPHONE, "录 5 秒自测回放")
         self.self_test_btn.setFixedHeight(42)
@@ -234,7 +240,7 @@ class VoicePage(ScrollArea):
         l_lay.addWidget(self.pitch_slider)
 
         self.formant_slider = _LabeledSlider(
-            "共振峰/明亮度 (纯 DSP 生效)", -1.0, 1.0, 0.05, config.dsp.formant_shift
+            "共振峰/声道微调 (AI+DSP 均生效，男变女推荐 +0.2~+0.4)", -1.0, 1.0, 0.05, config.dsp.formant_shift
         )
         self.formant_slider.valueChangedFloat.connect(self._set_formant)
         l_lay.addWidget(self.formant_slider)
@@ -266,7 +272,7 @@ class VoicePage(ScrollArea):
 
         sw_row = QHBoxLayout()
         sw_row.setSpacing(8)
-        sw_row.addWidget(BodyLabel("AI 去键盘声"))
+        sw_row.addWidget(BodyLabel("GTCRN 神经降噪"))
         self.ai_denoise_sw = SwitchButton()
         self.ai_denoise_sw.setOnText("开")
         self.ai_denoise_sw.setOffText("关")

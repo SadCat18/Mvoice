@@ -33,7 +33,7 @@ from mvoice.audio.devices import (
 )
 from mvoice.config import AppConfig
 from mvoice.engines.rvc_onnx import list_directml_adapters
-from scripts.download_assets import download_contentvec, is_contentvec_ready, is_rmvpe_ready
+from scripts.download_assets import download_contentvec, is_contentvec_ready, is_gtcrn_ready, is_rmvpe_ready
 
 
 class _AssetDownloadWorker(QThread):
@@ -138,11 +138,12 @@ class SettingsPage(ScrollArea):
         self.mon_combo = ComboBox()
         r_lay.addWidget(self.mon_combo, 3, 1)
 
-        r_lay.addWidget(BodyLabel("AI 延迟性能档位 (带 skip_head + 1.5s 长上下文)"), 4, 0)
+        r_lay.addWidget(BodyLabel("AI 延迟性能档位 (CUDA Graph 旗舰引擎 · 1.5s 长上下文)"), 4, 0)
         self.block_combo = ComboBox()
         for ms, label in (
-            (60, "极致竞技低延迟 (60 ms · RMVPE CUDA 图 ~100ms)"),
-            (80, "旗舰推荐 (80 ms · 低延迟+超低占用)"),
+            (40, "极限电竞低延迟 (40 ms · ~75~85ms 真延迟)"),
+            (60, "竞技低延迟 (60 ms · ~103ms 真延迟)"),
+            (80, "旗舰推荐 (80 ms · ~138ms 低延迟+超低占用)"),
             (100, "均衡流畅 (100 ms)"),
             (128, "稳定自然 (128 ms)"),
             (256, "核显兼容大缓冲 (256 ms · Intel DirectML)"),
@@ -159,7 +160,7 @@ class SettingsPage(ScrollArea):
         r_lay.addWidget(self.f0_combo, 5, 1)
 
         unload_row = QHBoxLayout()
-        unload_row.addWidget(BodyLabel("切「纯 DSP 模式」时自动卸载 AI 释放显存 (推荐 3A 游戏开启)"))
+        unload_row.addWidget(BodyLabel("切「纯 DSP 模式」自动释放显存 + 空闲 90 秒自动清理显存缓存"))
         unload_row.addStretch(1)
         self.unload_dsp_sw = SwitchButton()
         self.unload_dsp_sw.setOnText("开")
@@ -216,7 +217,7 @@ class SettingsPage(ScrollArea):
         as_lay.setContentsMargins(18, 16, 18, 16)
         as_lay.setSpacing(10)
         as_hdr = QHBoxLayout()
-        as_hdr.addWidget(StrongBodyLabel("AI 基础模型权重 (ContentVec + RMVPE)"))
+        as_hdr.addWidget(StrongBodyLabel("AI 基础模型权重 (ContentVec + RMVPE + GTCRN)"))
         as_hdr.addStretch(1)
         self.asset_status_lbl = CaptionLabel("")
         as_hdr.addWidget(self.asset_status_lbl)
@@ -396,12 +397,15 @@ class SettingsPage(ScrollArea):
         self.config.audio.monitor_device_name = next((d.name for d in self._outputs if d.id == mon_id), "")
         self.config.audio.block_ms = int(self.block_combo.currentData() or 80)
         self.config.audio.crossfade_ms = (
-            15 if self.config.audio.block_ms <= 60 else (20 if self.config.audio.block_ms <= 100 else 25)
+            12
+            if self.config.audio.block_ms <= 45
+            else (15 if self.config.audio.block_ms <= 60 else (20 if self.config.audio.block_ms <= 100 else 25))
         )
         self.config.audio.extra_context_ms = 1500
         self.config.audio.auto_switch_default_mic = self.auto_mic_sw.isChecked()
         self.config.ai.f0_method_realtime = str(self.f0_combo.currentData() or "rmvpe")
         self.config.ai.unload_vram_on_dsp = self.unload_dsp_sw.isChecked()
+        self.config.ai.idle_trim_seconds = 90 if self.unload_dsp_sw.isChecked() else 0
         self.config.ai.engine = str(self.engine_combo.currentData() or "rvc_torch")
         self.config.ai.directml_device_id = int(
             self.dml_combo.currentData() if self.dml_combo.currentData() is not None else -1
@@ -417,8 +421,9 @@ class SettingsPage(ScrollArea):
     def refresh_asset_status(self) -> None:
         cv_ok = is_contentvec_ready()
         rm_ok = is_rmvpe_ready()
-        if cv_ok and rm_ok:
-            self.asset_status_lbl.setText("✅ ContentVec 已就绪 | ✅ RMVPE 已就绪")
+        gt_ok = is_gtcrn_ready()
+        if cv_ok and rm_ok and gt_ok:
+            self.asset_status_lbl.setText("✅ ContentVec | ✅ RMVPE | ✅ GTCRN 已就绪")
             self.dl_asset_btn.setText("重新校验基础权重")
         else:
             missing = []
@@ -426,8 +431,10 @@ class SettingsPage(ScrollArea):
                 missing.append("ContentVec")
             if not rm_ok:
                 missing.append("RMVPE")
+            if not gt_ok:
+                missing.append("GTCRN")
             self.asset_status_lbl.setText(f"❌ 待下载: {', '.join(missing)}")
-            self.dl_asset_btn.setText("一键下载 ContentVec + RMVPE")
+            self.dl_asset_btn.setText("一键下载基础权重")
 
     def _start_download_assets(self) -> None:
         mirror = self.mirror_edit.text().strip() or "https://hf-mirror.com"
